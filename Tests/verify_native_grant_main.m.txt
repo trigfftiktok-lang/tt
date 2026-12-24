@@ -1,0 +1,213 @@
+
+static int checks = 0;
+static void expect(BOOL condition, const char *message)
+{
+    checks++;
+    if (!condition) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
+}
+
+static NSUInteger releaseCount(int64_t handle)
+{
+    return [testNativeReleaseCounts[@(handle)] unsignedIntegerValue];
+}
+
+// Mirror the grant success path while exercising production cache and lease
+// helpers. Only native issuance/release is replaced for desktop execution.
+static void storeAndBorrow(NSString *path, int64_t handle)
+{
+    WQInit();
+    [gWQLock lock];
+    WQCacheStore(path, handle);
+    WQBorrowToken(handle);
+    [gWQLock unlock];
+}
+
+static void verifyCacheLeases(void)
+{
+    WQInit();
+    int64_t handle = -1;
+    NSString *zeroPath = @"/private/var/wq-fixture-zero";
+    storeAndBorrow(zeroPath, 0);
+    expect(WQCacheGet(zeroPath, &handle) && handle == 0, "zero is a valid cached native handle");
+    WQBorrowToken(handle);
+    worse_query_forget_path("/var/wq-fixture-zero/");
+    expect(!WQCacheGet(zeroPath, &handle), "targeted invalidation normalizes /var and trailing slash");
+    expect(releaseCount(0) == 0, "invalidation cannot revoke a zero handle with two borrowers");
+    worse_query_release(0);
+    expect(releaseCount(0) == 0, "one remaining borrower keeps the token alive");
+    worse_query_release(0);
+    expect(releaseCount(0) == 1 && gWQLeases[@0] == nil, "last borrower releases zero exactly once");
+    worse_query_release(0);
+    worse_query_release(-1);
+    expect(releaseCount(0) == 1 && releaseCount(-1) == 0, "returned and negative handles do not release again");
+
+    NSString *firstPath = @"/private/var/wq-fixture-first";
+    NSString *otherPath = @"/private/var/wq-fixture-other";
+    storeAndBorrow(firstPath, 11);
+    storeAndBorrow(otherPath, 12);
+    worse_query_release(11);
+    expect(releaseCount(11) == 0, "returning a lease preserves a reusable cached token");
+    worse_query_forget_path(firstPath.fileSystemRepresentation);
+    expect(releaseCount(11) == 1 && releaseCount(12) == 0, "targeted invalidation leaves unrelated active token intact");
+    worse_query_forget_path("relative/invalid");
+    expect(WQCacheGet(otherPath, &handle) && handle == 12, "invalid path cannot invalidate another cache entry");
+    worse_query_forget_all();
+    expect(releaseCount(12) == 0 && gWQCache.count == 0, "global invalidation drops lookups without revoking borrowers");
+    worse_query_release(12);
+    expect(releaseCount(12) == 1, "forgotten active token is released when its caller finishes");
+
+    // Multiple native consumes may return the same numeric handle. Replacing
+    // a lookup must adopt the new native reference before detaching the old.
+    storeAndBorrow(firstPath, 21);
+    storeAndBorrow(firstPath, 21);
+    worse_query_forget_path(firstPath.fileSystemRepresentation);
+    expect(releaseCount(21) == 0, "same-handle replacement preserves both borrowers");
+    worse_query_release(21);
+    expect(releaseCount(21) == 0, "same-handle first borrower cannot revoke second borrower");
+    worse_query_release(21);
+    expect(releaseCount(21) == 2, "two consumed references are each released once after both borrowers finish");
+    storeAndBorrow(firstPath, 22);
+    storeAndBorrow(otherPath, 22);
+    worse_query_release(22);
+    worse_query_release(22);
+    worse_query_forget_path(firstPath.fileSystemRepresentation);
+    expect(releaseCount(22) == 0, "another cached path keeps a repeated native handle alive");
+    worse_query_forget_path(otherPath.fileSystemRepresentation);
+    expect(releaseCount(22) == 2, "shared-path native consume references are balanced");
+
+    // This is the same eviction helper used after a failed cached-token
+    // verification. Renewing that path cannot revoke the old caller's lease.
+    storeAndBorrow(firstPath, 31);
+    [gWQLock lock];
+    WQCacheRemove(firstPath);
+    [gWQLock unlock];
+    storeAndBorrow(firstPath, 32);
+    expect(releaseCount(31) == 0 && releaseCount(32) == 0, "verification eviction keeps old and renewed callers alive");
+    worse_query_release(31);
+    expect(releaseCount(31) == 1 && releaseCount(32) == 0, "returning old lease does not revoke replacement");
+    worse_query_release(32);
+    worse_query_forget_all();
+    expect(releaseCount(32) == 1, "replacement native token is eventually released once");
+
+    storeAndBorrow(@"/private/var/wq-fixture-pinned", 41);
+    for (NSUInteger i = 0; i < WQCacheLimit; i++) {
+        NSString *path = [NSString stringWithFormat:@"/private/var/wq-fixture-lru-%lu", (unsigned long)i];
+        int64_t freshHandle = 1000 + (int64_t)i;
+        storeAndBorrow(path, freshHandle);
+        worse_query_release(freshHandle);
+    }
+    expect(gWQCache.count == WQCacheLimit, "LRU remains bounded while a caller keeps an evicted token");
+    expect(!WQCacheGet(@"/private/var/wq-fixture-pinned", &handle) && releaseCount(41) == 0,
+           "LRU eviction cannot revoke a caller's active token");
+    worse_query_forget_all();
+    expect(releaseCount(41) == 0, "forget-all also respects a previously evicted active token");
+    for (NSUInteger i = 0; i < WQCacheLimit; i++) {
+        expect(releaseCount(1000 + (int64_t)i) == 1, "each unborrowed LRU token is released exactly once");
+    }
+    worse_query_release(41);
+    expect(releaseCount(41) == 1 && gWQLeases.count == 0, "last evicted borrower releases token and all lease records drain");
+    worse_query_forget_all();
+    expect(releaseCount(41) == 1, "repeated invalidation does not double release native token");
+}
+
+int main(void)
+{
+    @autoreleasepool {
+        // Exercise the public production wrapper with a backend that changes
+        // errno; grant status and the caller's original error are independent.
+        const int originalErrors[] = {0, ENOENT, EPERM, EACCES};
+        const int64_t results[] = {0, 42, -1, -8, -9};
+        for (NSUInteger i = 0; i < sizeof(originalErrors) / sizeof(originalErrors[0]); i++) {
+            for (NSUInteger j = 0; j < sizeof(results) / sizeof(results[0]); j++) {
+                for (int writable = 0; writable <= 1; writable++) {
+                    testGrantResult = results[j];
+                    errno = originalErrors[i];
+                    int64_t result = worse_query_grant_ex("/var/test", writable);
+                    int preservedError = errno;
+                    expect(result == results[j], "grant wrapper preserves backend result");
+                    expect(preservedError == originalErrors[i], "grant wrapper preserves caller errno");
+                    expect(testGrantWrite == writable, "grant wrapper forwards write requirement");
+                }
+            }
+        }
+        verifyCacheLeases();
+        expect(kWQFlagCandidateCount == 5, "five bounded native flag candidates");
+        expect(kWQFlagCandidates[0] == 0x0000008000000000ULL
+               && kWQFlagCandidates[1] == 0x0000000800000000ULL,
+               "original known flag values retain first priority");
+        expect(WQCandidateIndexForAttempt(-1, 26, 0) == 1, "iOS 26 starts with its known alternative");
+        expect(WQCandidateIndexForAttempt(-1, 27, 0) == 0, "iOS 27 starts with its known standard");
+        expect(WQCandidateIndexForAttempt(99, 27, 0) == 0, "invalid learned preference uses OS default");
+        expect(WQCandidateIndexForAttempt(0, 27, -1) == -1
+               && WQCandidateIndexForAttempt(0, 27, 5) == -1, "candidate walk rejects attempts outside its bound");
+        for (int preferred = 0; preferred < kWQFlagCandidateCount; preferred++) {
+            BOOL seen[5] = {NO};
+            for (int attempt = 0; attempt < kWQFlagCandidateCount; attempt++) {
+                int index = WQCandidateIndexForAttempt(preferred, 27, attempt);
+                expect(index >= 0 && index < 5 && !seen[index], "failed preference walks every candidate exactly once");
+                seen[index] = YES;
+            }
+            expect(WQCandidateIndexForAttempt(preferred, 27, 0) == preferred, "learned valid preference goes first");
+        }
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSString *key = WQPreferredFlagsKeyForCurrentMajor();
+        id previous = [defaults objectForKey:key];
+        NSString *expectedKey = [NSString stringWithFormat:@"wq.preferredQueryFlags.v%ld",
+                                (long)NSProcessInfo.processInfo.operatingSystemVersion.majorVersion];
+        expect([key isEqualToString:expectedKey], "learned preference is isolated by OS major");
+        WQSavePreferredFlags(3);
+        expect(WQPreferredFlags() == 3, "valid learned candidate round-trips");
+        WQSavePreferredFlags(99);
+        expect(WQPreferredFlags() == 3, "invalid candidate cannot replace a working preference");
+        WQClearPreferredFlags();
+        expect(WQPreferredFlags() == -1, "failed preference can be cleared for self-healing");
+        [defaults setInteger:99 forKey:key];
+        expect(WQPreferredFlags() == -1, "invalid persisted candidate is not trusted");
+        if (previous) [defaults setObject:previous forKey:key];
+        else [defaults removeObjectForKey:key];
+
+        NSFileManager *manager = NSFileManager.defaultManager;
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                          [@"5013-grant-fixture-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        expect([manager createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil], "create directory fixture");
+        NSString *file = [root stringByAppendingPathComponent:@"payload.bin"];
+        NSData *original = [@"existing payload must never change" dataUsingEncoding:NSUTF8StringEncoding];
+        expect([original writeToFile:file atomically:YES], "create regular-file fixture");
+        expect(WQTokenVerificationCode(file, 0) == 0, "read verification accepts a readable regular file");
+        expect(WQTokenVerificationCode(file, 1) == 0, "write verification accepts an owned regular file");
+        expect([[NSData dataWithContentsOfFile:file] isEqualToData:original], "regular-file write probe neither writes nor truncates");
+
+        NSArray *before = [manager contentsOfDirectoryAtPath:root error:nil];
+        for (int attempt = 0; attempt < 20; attempt++) {
+            expect(WQTokenVerificationCode(root, 1) == 0, "directory create/unlink probe succeeds");
+        }
+        NSArray *after = [manager contentsOfDirectoryAtPath:root error:nil];
+        expect([NSSet setWithArray:before].count == [NSSet setWithArray:after].count
+               && [[NSSet setWithArray:before] isEqualToSet:[NSSet setWithArray:after]],
+               "directory probes remove every temporary file");
+
+        NSString *link = [root stringByAppendingPathComponent:@"payload-link"];
+        expect(symlink(file.fileSystemRepresentation, link.fileSystemRepresentation) == 0, "create symlink fixture");
+        expect(WQTokenVerificationCode(link, 0) == -8 && WQTokenVerificationCode(link, 1) == -8,
+               "symlink is never accepted as an ordinary verified target");
+        NSString *pipe = [root stringByAppendingPathComponent:@"payload-pipe"];
+        expect(mkfifo(pipe.fileSystemRepresentation, 0600) == 0, "create FIFO fixture");
+        expect(WQTokenVerificationCode(pipe, 0) == -8 && WQTokenVerificationCode(pipe, 1) == -8,
+               "nonregular target is rejected without waiting for a writer");
+        expect(WQTokenVerificationCode([root stringByAppendingPathComponent:@"missing"], 0) == -8,
+               "missing target has distinct unopenable verification code");
+
+        NSString *readOnly = [root stringByAppendingPathComponent:@"read-only"];
+        expect([manager createDirectoryAtPath:readOnly withIntermediateDirectories:NO attributes:nil error:nil], "create read-only fixture");
+        expect(chmod(readOnly.fileSystemRepresentation, 0555) == 0, "make directory read-only");
+        if (geteuid() != 0) {
+            expect(WQTokenVerificationCode(readOnly, 0) == 0, "read-only directory remains a valid browse target");
+            expect(WQTokenVerificationCode(readOnly, 1) == -9, "write denial is distinct from inability to read");
+        }
+        chmod(readOnly.fileSystemRepresentation, 0700);
+        expect([[NSData dataWithContentsOfFile:file] isEqualToData:original], "all verification leaves original payload unchanged");
+        expect([manager removeItemAtPath:root error:nil], "remove fixture tree");
+        printf("PASS: native grant selection, filesystem verification and token lease lifetimes (%d checks)\n", checks);
+    }
+    return 0;
+}

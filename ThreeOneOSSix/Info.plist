@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>ATH ELITE</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>ATH ELITE Patch Package</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>bannei.id.vn.patch-package</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>ATH ELITE Config Package</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>bannei.id.vn.config-package</string>
+			</array>
+		</dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Device Pairing Record</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>bannei.id.vn.device-pairing</string>
+                <string>com.apple.property-list</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Files opened with ATH ELITE</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array><string>public.data</string></array>
+        </dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>bannei.id.vn</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ATH ELITE</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>ATHPackageName</key>
+	<string>ATH ELITE</string>
+	<key>ATHMaintenanceAPIBaseURL</key>
+	<string>https://ath-elite-control.rasedog.workers.dev</string>
+	<key>CFBundleShortVersionString</key>
+	<string>3.2.21</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>bannei.id.vn.patch-import</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>fivezeroonethree</string>
+				<string>threeoneossix</string>
+				<string>threeoneosfive</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>44</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<key>MinimumOSVersion</key>
+	<string>15.0</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>ATH ELITE needs access to documents.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>ATH ELITE connects to this device through LocalDevVPN to use AirLift with your pairing file.</string>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>bannei.id.vn.device-pairing</string>
+            <key>UTTypeDescription</key>
+            <string>Device Pairing Record</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>mobiledevicepairing</string>
+                    <string>mobilepair</string>
+                    <string>mobilepairing</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>ATH ELITE needs access to photos for wallpaper and launch artwork customization.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>ATH ELITE saves exported launch artwork images to your photo library.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>ATH ELITE Patch Package</string>
+			<key>UTTypeIdentifier</key>
+			<string>bannei.id.vn.patch-package</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>5013</string>
+					<string>3106</string>
+					<string>3105</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-5013-patch</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>ATH ELITE Config Package</string>
+			<key>UTTypeIdentifier</key>
+			<string>bannei.id.vn.config-package</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>5013cfg</string>
+					<string>3106cfg</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-5013-config</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

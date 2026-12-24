@@ -1,0 +1,29 @@
+name: Verify local update policy
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version to verify
+        required: true
+        default: '3.2.21'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the local updater policy
+        env:
+          EXPECTED_RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          cp Tests/verify_update_e2e.swift.txt "$RUNNER_TEMP/update-e2e-main.swift"
+          swiftc -O -parse-as-library -swift-version 5 \
+            ThreeOneOSSix/helpers/AppUpdateChecker.swift "$RUNNER_TEMP/update-e2e-main.swift" \
+            -o "$RUNNER_TEMP/update-e2e"
+          "$RUNNER_TEMP/update-e2e"

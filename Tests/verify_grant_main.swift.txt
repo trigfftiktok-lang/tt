@@ -1,0 +1,138 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+var checks = 0
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    checks += 1
+    if !condition() { fatalError(message) }
+}
+
+let permission = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+let notFound = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+let privatePath = "/private/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-123456789ABC/Documents/com.example.secret"
+var events: [String] = []
+var attempts = 0
+
+let direct = try GrantRetry.withReadRetry(
+    directory: privatePath, backend: "worse_query",
+    grant: { _ in events.append("grant"); return 7 },
+    release: { _ in events.append("release") },
+    invalidate: { events.append("invalidate") }
+) { events.append("read"); return 42 }
+expect(direct == 42 && events == ["read"], "Existing MCM/direct access must not require a new grant")
+
+events = []; attempts = 0
+let renewed = try GrantRetry.withReadRetry(
+    directory: privatePath, backend: "worse_query",
+    grant: { path in expect(path == privatePath, "Grant the requested directory"); events.append("grant"); return 0 },
+    release: { handle in expect(handle == 0, "Handle zero is valid and must be released"); events.append("release") },
+    invalidate: { events.append("invalidate") }
+) {
+    attempts += 1; events.append("read")
+    if attempts == 1 { throw permission }
+    return "listed"
+}
+expect(renewed == "listed", "A renewed read returns its real result")
+expect(events == ["read", "invalidate", "grant", "read", "release"], "Renew once and retain the grant through the read")
+
+events = []; attempts = 0
+do {
+    let _: Int = try GrantRetry.withReadRetry(
+        directory: privatePath, backend: "worse_query",
+        grant: { _ in events.append("grant"); return 9 },
+        release: { _ in events.append("release") },
+        invalidate: { events.append("invalidate") }
+    ) { attempts += 1; throw permission }
+    fatalError("A second permission failure must be reported")
+} catch let failure as GrantFailure {
+    expect(failure == .readDenied(errno: Int32(EACCES), backend: "worse_query", grantCode: 9), "Retain numeric attribution without a path")
+    expect(!failure.diagnosticSummary.contains(privatePath), "Failure summaries must redact private targets")
+}
+expect(attempts == 2 && events == ["invalidate", "grant", "release"], "Exactly one retry, invalidation and release after failure")
+
+events = []; attempts = 0
+do {
+    let _: Int = try GrantRetry.withReadRetry(
+        directory: privatePath, backend: "worse_query",
+        grant: { _ in events.append("grant"); return 10 },
+        release: { _ in events.append("release") },
+        invalidate: { events.append("invalidate") }
+    ) {
+        attempts += 1
+        if attempts == 1 { throw permission }
+        throw notFound
+    }
+    fatalError("Missing file must propagate")
+} catch {
+    expect((error as NSError) === notFound, "A second nonpermission error must not become a grant failure")
+}
+expect(attempts == 2 && events.last == "release", "Release also follows a nonpermission retry failure")
+
+events = []
+do {
+    let _: Int = try GrantRetry.withReadRetry(
+        directory: privatePath, backend: "worse_query",
+        appGroupMissing: { true },
+        grant: { _ in events.append("grant"); return -1 },
+        release: { _ in events.append("release") },
+        invalidate: { events.append("invalidate") }
+    ) { throw permission }
+    fatalError("A refused renewed grant must fail")
+} catch let failure as GrantFailure {
+    expect(failure.errorDescription == "sandbox.error.no_app_group", "Missing entitlement needs explicit worse_query context")
+}
+expect(events == ["invalidate", "grant"], "Do not release negative sentinel handles")
+
+events = []
+do {
+    let _: Int = try GrantRetry.withReadRetry(
+        directory: privatePath, backend: "worse_query",
+        grant: { _ in events.append("grant"); return 1 },
+        release: { _ in events.append("release") },
+        invalidate: { events.append("invalidate") }
+    ) { throw notFound }
+    fatalError("First missing-file error must propagate")
+} catch { expect((error as NSError) === notFound, "Preserve the original nonpermission error") }
+expect(events.isEmpty, "Nonpermission errors must not invalidate, grant or retry")
+
+expect(GrantRetry.isPermissionDenied(POSIXError(.EPERM)), "Recognize POSIXError")
+expect(GrantRetry.isPermissionDenied(NSError(domain: NSCocoaErrorDomain, code: CocoaError.Code.fileReadNoPermission.rawValue)), "Recognize Cocoa read permission errors")
+expect(GrantRetry.isPermissionDenied(NSError(domain: "wrapper", code: 0, userInfo: [NSUnderlyingErrorKey: permission])), "Follow an actual underlying error")
+expect(!GrantRetry.isPermissionDenied(NSError(domain: NSPOSIXErrorDomain, code: Int(EROFS))), "Read-only filesystem is not a stale-token read retry")
+expect(!GrantRetry.isPermissionDenied(NSError(domain: "unrelated", code: Int(EACCES))), "Respect error domains")
+expect(!GrantRetry.isPermissionDenied(NSError(domain: "wrapper", code: 0, userInfo: [NSLocalizedDescriptionKey: "operation failed errno 13"])), "Never infer permission from arbitrary strings")
+var tooDeep = permission
+for _ in 0..<8 { tooDeep = NSError(domain: "wrapper", code: 0, userInfo: [NSUnderlyingErrorKey: tooDeep]) }
+expect(!GrantRetry.isPermissionDenied(tooDeep), "Underlying-error traversal must be bounded")
+
+for backend in ["kernel", "mha_container", "AirLift (pairing)", "bad_query", "unsupported"] {
+    expect(GrantRetry.failureKey(for: -1, backend: backend, appGroupMissing: true) == "sandbox.error.grant_denied", "Other backend sentinels must not be called missing App Group")
+}
+expect(GrantRetry.failureKey(for: -1, backend: "worse_query") == "sandbox.error.grant_denied", "Invalid paths with a valid entitlement remain generic")
+expect(GrantRetry.failureKey(for: -9, backend: "worse_query") == "sandbox.error.token_read_only", "Readable but nonwritable token is distinct")
+expect(GrantRetry.failureKey(for: -8, backend: "worse_query") == "sandbox.error.token_unopenable", "Unopenable token is distinct")
+
+SandboxDiagnostics.reset()
+for index in 0..<75 {
+    SandboxDiagnostics.record(code: Int64(index), path: privatePath, backend: "worse_query")
+}
+let ring = SandboxDiagnostics.recentGrants
+expect(ring.count == SandboxDiagnostics.ringLimit && ring.first?.code == 25 && ring.last?.code == 74, "Keep only the newest fifty grants")
+expect(ring.allSatisfy { $0.scope == "application-data" }, "Retain coarse scope, not the path")
+SandboxDiagnostics.record(code: -1, path: privatePath, backend: "com.example.secret")
+expect(SandboxDiagnostics.lastGrant?.backend == "other", "Do not retain arbitrary backend identifiers")
+let report = SandboxDiagnostics.exportText()
+expect(!report.contains(privatePath) && !report.contains("com.example.secret") && !report.contains("12345678-1234"), "Default reports must contain no path, UUID or bundle ID")
+expect(report.contains("paths and identifiers redacted"), "State redaction explicitly")
+SandboxDiagnostics.reset()
+DispatchQueue.concurrentPerform(iterations: 8) { _ in
+    for _ in 0..<100 { SandboxDiagnostics.record(code: -8, path: privatePath, backend: "worse_query") }
+}
+expect(SandboxDiagnostics.recentGrants.count == SandboxDiagnostics.ringLimit, "Concurrent grant recording remains bounded")
+SandboxDiagnostics.reset()
+expect(SandboxDiagnostics.lastGrant == nil, "Reset removes the entire ring")
+print("PASS: grant read retry and redacted diagnostics (\(checks) checks)")

@@ -1,0 +1,262 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+// App-global services are adapters; the TextFileService source is compiled
+// unchanged beside this fixture. This is not a backup-engine regression test.
+enum ContainerStore {
+    static var paths: [String] = []
+    static var grantResult: Int64 = 41
+    static func grantContainerAccess(_ path: String) -> Int64 {
+        paths.append(path)
+        return grantResult
+    }
+}
+
+enum SandboxAccess {
+    static var releases: [Int64] = []
+    static func release(_ handle: Int64) { releases.append(handle) }
+}
+
+enum FileReplaceService {
+    static var checkedPaths: [String] = []
+    static func blockedSystemPathReason(for path: String) -> String? {
+        checkedPaths.append(path)
+        return path.components(separatedBy: "/").contains("protected-area")
+            ? "filereplace.blocked.prefix" : nil
+    }
+}
+
+enum BackupFeature { case file }
+enum VerifiedFileWriter {
+    struct Call {
+        let before: Data
+        let after: Data
+        let path: String
+        let containerPath: String?
+        let bundleID: String?
+    }
+    static var calls: [Call] = []
+    static var fail = false
+    static func write(
+        _ data: Data,
+        to target: URL,
+        feature: BackupFeature,
+        reason: String,
+        containerPath: String? = nil,
+        bundleID: String? = nil
+    ) throws {
+        let before = try Data(contentsOf: target)
+        calls.append(Call(before: before, after: data, path: target.path,
+                          containerPath: containerPath, bundleID: bundleID))
+        if fail { throw NSError(domain: "TextFixture", code: 1) }
+        try data.write(to: target)
+        guard try Data(contentsOf: target) == data else { fatalError("Fixture write mismatch") }
+    }
+}
+
+@main
+struct TextFileTests {
+    private static var assertions = 0
+
+    private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError("FAIL: " + message) }
+        assertions += 1
+    }
+
+    private static func expectError(_ expected: TextFileError, _ message: String, _ action: () throws -> Void) {
+        do {
+            try action()
+            fatalError("FAIL: expected \(expected) — \(message)")
+        } catch let error as TextFileError {
+            expect(error == expected, message + " (\(error))")
+        } catch {
+            fatalError("FAIL: unexpected error \(error) — \(message)")
+        }
+    }
+
+    private static func encoded(_ text: String, _ encoding: TextFileEncoding) -> Data {
+        switch encoding {
+        case .utf8: return Data(text.utf8)
+        case .utf8BOM: return Data([0xEF, 0xBB, 0xBF]) + Data(text.utf8)
+        case .utf16LE: return Data([0xFF, 0xFE]) + text.data(using: .utf16LittleEndian)!
+        case .utf16BE: return Data([0xFE, 0xFF]) + text.data(using: .utf16BigEndian)!
+        }
+    }
+
+    static func main() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("5013-text-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let target = root.appendingPathComponent("document.txt")
+
+        for suffix in ["txt", "TEXT", "md", "log", "csv", "json", "xml", "yaml", "yml", "ini", "conf", "cfg", "strings"] {
+            expect(TextFileService.supports(path: "document." + suffix), "routes supported extension " + suffix)
+        }
+        for path in ["document", "image.png", "database.sqlite", "archive.zip", "app.plist"] {
+            expect(!TextFileService.supports(path: path), "does not route unsupported extension " + path)
+        }
+        expectError(.unsupported, "nonlocal URL rejected") {
+            _ = try TextFileService.load(from: URL(string: "https://example.invalid/document.txt")!)
+        }
+
+        // Canonically equivalent Unicode strings are not interchangeable byte
+        // snapshots: the exact scalar spelling, BOM, and mixed EOLs survive.
+        let mixed = "Tiếng Việt 👩🏽‍💻\r\nCafe\u{0301}\n한국어\r尾\t  "
+        for encoding in TextFileEncoding.allCases {
+            let bytes = encoded(mixed, encoding)
+            try bytes.write(to: target)
+            let snapshot = try TextFileService.load(from: target)
+            expect(snapshot.encoding == encoding, "detects \(encoding)")
+            expect(Array(snapshot.text.unicodeScalars) == Array(mixed.unicodeScalars), "retains exact Unicode scalars \(encoding)")
+            expect(snapshot.data == bytes, "retains original bytes \(encoding)")
+            let calls = VerifiedFileWriter.calls.count
+            let noOp = try TextFileService.save(text: snapshot.text, encoding: encoding, lineEnding: .preserve,
+                                               original: snapshot, to: target, containerPath: root.path, bundleID: "test.bundle")
+            expect(noOp.data == bytes, "unchanged save is byte faithful \(encoding)")
+            expect(VerifiedFileWriter.calls.count == calls, "unchanged save avoids unnecessary backup/write \(encoding)")
+            let edited = mixed + "!"
+            let saved = try TextFileService.save(text: edited, encoding: encoding, lineEnding: .preserve,
+                                                original: snapshot, to: target, containerPath: root.path, bundleID: "test.bundle")
+            expect(saved.data == encoded(edited, encoding), "edited preserve retains BOM and mixed newlines \(encoding)")
+            let diskBytes = try Data(contentsOf: target)
+            expect(diskBytes == saved.data, "writes encoded content \(encoding)")
+            expect(VerifiedFileWriter.calls.last?.before == bytes, "writer sees original backup bytes \(encoding)")
+            expect(VerifiedFileWriter.calls.last?.bundleID == "test.bundle", "passes backup bundle identity \(encoding)")
+            expect(VerifiedFileWriter.calls.last?.containerPath == root.path, "passes backup container identity \(encoding)")
+        }
+
+        for encoding in TextFileEncoding.allCases {
+            try encoded("", encoding).write(to: target)
+            let empty = try TextFileService.load(from: target)
+            expect(empty.text.isEmpty && empty.encoding == encoding, "empty text valid \(encoding)")
+        }
+
+        let invalidEncodings: [Data] = [
+            Data([0xC0, 0xAF]), Data([0xE2, 0x82]),
+            Data([0xFF, 0xFE, 0x61]), Data([0xFE, 0xFF, 0x00]),
+            Data([0xFF, 0xFE, 0x00, 0xD8]), Data([0xFE, 0xFF, 0xDC, 0x00]),
+            Data([0xFF, 0xFE, 0x00, 0x00, 0x61, 0x00, 0x00, 0x00]),
+            Data([0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x61]),
+        ]
+        for (index, data) in invalidEncodings.enumerated() {
+            try data.write(to: target)
+            expectError(.encoding, "rejects malformed encoding \(index)") {
+                _ = try TextFileService.load(from: target)
+            }
+        }
+        for text in ["a\0b", "a\u{01}b", "a\u{7F}b", "a\u{85}b"] {
+            try Data(text.utf8).write(to: target)
+            expectError(.binary, "rejects binary/control payload") { _ = try TextFileService.load(from: target) }
+        }
+
+        let mixedLines = "a\r\nb\nc\rd"
+        for (ending, expected) in [(TextLineEnding.lf, "a\nb\nc\nd"), (.crlf, "a\r\nb\r\nc\r\nd"), (.cr, "a\rb\rc\rd")] {
+            try Data(mixedLines.utf8).write(to: target)
+            let original = try TextFileService.load(from: target)
+            let saved = try TextFileService.save(text: mixedLines, encoding: .utf8, lineEnding: ending,
+                                                original: original, to: target, containerPath: root.path, bundleID: nil)
+            expect(saved.data == Data(expected.utf8), "explicit \(ending) conversion avoids duplicate CR")
+        }
+
+        expect(TextFileService.trimTrailingWhitespace(" a  \r\nb\t\r c \n\t\nlast\t ") == " a\r\nb\r c\n\nlast", "trim retains exact mixed line endings and leading spaces")
+        expect(TextFileService.trimTrailingWhitespace(" \t") == "", "trim whitespace-only document")
+        expect(TextFileService.replaceTabs("\ta\r\n\tb\rc\n") == "    a\r\n    b\rc\n", "tabs expand without newline normalization")
+        expect(TextFileService.replaceTabs("\ta", spaces: 2) == "  a", "custom tab width")
+        expect(TextFileService.replaceTabs("\ta", spaces: 0) == "a", "zero tab width")
+
+        try Data("original".utf8).write(to: target)
+        let original = try TextFileService.load(from: target)
+        let callsBeforeConflict = VerifiedFileWriter.calls.count
+        try Data("external".utf8).write(to: target)
+        expectError(.changed, "external update prevents overwrite") {
+            _ = try TextFileService.save(text: "my edit", encoding: .utf8, lineEnding: .preserve,
+                                        original: original, to: target, containerPath: root.path, bundleID: nil)
+        }
+        let conflictBytes = try Data(contentsOf: target)
+        expect(conflictBytes == Data("external".utf8), "conflict retains external bytes")
+        expect(VerifiedFileWriter.calls.count == callsBeforeConflict, "conflict fails before backup/write")
+
+        try original.data.write(to: target)
+        expectError(.binary, "rejects newly typed control payload before write") {
+            _ = try TextFileService.save(text: "a\0b", encoding: .utf8, lineEnding: .preserve,
+                                        original: original, to: target, containerPath: root.path, bundleID: nil)
+        }
+        expectError(.tooLarge, "encoded UTF16 plus BOM obeys byte cap") {
+            _ = try TextFileService.save(text: String(repeating: "a", count: TextFileService.maximumBytes / 2),
+                                        encoding: .utf16LE, lineEnding: .preserve, original: original,
+                                        to: target, containerPath: root.path, bundleID: nil)
+        }
+        let invalidOutputBytes = try Data(contentsOf: target)
+        expect(invalidOutputBytes == original.data, "invalid output leaves file unchanged")
+
+        try Data(repeating: 0x61, count: TextFileService.maximumBytes).write(to: target)
+        let atLimit = try TextFileService.load(from: target)
+        expect(atLimit.data.count == TextFileService.maximumBytes, "reads exactly maximum bytes")
+        try Data(repeating: 0x61, count: TextFileService.maximumBytes + 1).write(to: target)
+        expectError(.tooLarge, "rejects oversized input rather than truncating") { _ = try TextFileService.load(from: target) }
+
+        let directory = root.appendingPathComponent("folder.txt", isDirectory: true)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        expectError(.notRegular, "directory rejected") { _ = try TextFileService.load(from: directory) }
+        let link = root.appendingPathComponent("link.txt")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        expectError(.notRegular, "final symlink rejected") { _ = try TextFileService.load(from: link) }
+        let fifo = root.appendingPathComponent("pipe.txt")
+        guard mkfifo(fifo.path, mode_t(0o600)) == 0 else { fatalError("Could not create FIFO fixture") }
+        expectError(.notRegular, "FIFO rejected without blocking") { _ = try TextFileService.load(from: fifo) }
+        expectError(.read, "missing file rejected") { _ = try TextFileService.load(from: root.appendingPathComponent("missing.txt")) }
+
+        let owned = root.appendingPathComponent("owned", isDirectory: true)
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: owned, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        let external = outside.appendingPathComponent("external.txt")
+        try Data("external".utf8).write(to: external)
+        let outsideOriginal = try TextFileService.load(from: external)
+        expectError(.protected, "outside-container target rejected") {
+            _ = try TextFileService.save(text: "changed", encoding: .utf8, lineEnding: .preserve,
+                                        original: outsideOriginal, to: external, containerPath: owned.path, bundleID: nil)
+        }
+        let directoryLink = owned.appendingPathComponent("linked", isDirectory: true)
+        try fm.createSymbolicLink(at: directoryLink, withDestinationURL: outside)
+        expectError(.protected, "child-directory symlink escape rejected") {
+            _ = try TextFileService.save(text: "changed", encoding: .utf8, lineEnding: .preserve,
+                                        original: outsideOriginal, to: directoryLink.appendingPathComponent("external.txt"),
+                                        containerPath: owned.path, bundleID: nil)
+        }
+        let protected = root.appendingPathComponent("protected-area", isDirectory: true)
+        try fm.createDirectory(at: protected, withIntermediateDirectories: true)
+        let protectedFile = protected.appendingPathComponent("private.txt")
+        try Data("protected".utf8).write(to: protectedFile)
+        let protectedOriginal = try TextFileService.load(from: protectedFile)
+        expectError(.protected, "protected-path policy enforced") {
+            _ = try TextFileService.save(text: "changed", encoding: .utf8, lineEnding: .preserve,
+                                        original: protectedOriginal, to: protectedFile, containerPath: root.path, bundleID: nil)
+        }
+
+        try Data("original".utf8).write(to: target)
+        let failureOriginal = try TextFileService.load(from: target)
+        let callsBeforeFailure = VerifiedFileWriter.calls.count
+        VerifiedFileWriter.fail = true
+        expectError(.write, "writer failure reported without retry") {
+            _ = try TextFileService.save(text: "changed", encoding: .utf8, lineEnding: .preserve,
+                                        original: failureOriginal, to: target, containerPath: root.path, bundleID: nil)
+        }
+        VerifiedFileWriter.fail = false
+        expect(VerifiedFileWriter.calls.count == callsBeforeFailure + 1, "failed write attempted once")
+        expect(ContainerStore.paths.count == SandboxAccess.releases.count, "grants released on every success and error")
+        expect(Set(SandboxAccess.releases) == [41], "releases only owned valid handles")
+        expect(ContainerStore.paths.allSatisfy { !$0.hasSuffix(".txt") }, "grants parent directory rather than file")
+        ContainerStore.grantResult = -1
+        let releases = SandboxAccess.releases.count
+        _ = try TextFileService.load(from: target)
+        expect(SandboxAccess.releases.count == releases, "negative grant handle is not released")
+
+        print("PASS: \(assertions) production text-file service assertions")
+    }
+}

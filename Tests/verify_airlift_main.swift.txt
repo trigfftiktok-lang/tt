@@ -1,0 +1,58 @@
+import Foundation
+
+var checks = 0
+func check(_ condition: Bool, _ message: String) {
+    checks += 1
+    if !condition { fatalError(message) }
+}
+func rejects(_ operation: () throws -> Void, _ message: String) {
+    do { try operation(); fatalError(message) }
+    catch { checks += 1 }
+}
+func plist(_ dictionary: [String: Any], format: PropertyListSerialization.PropertyListFormat = .xml) throws -> Data {
+    try PropertyListSerialization.data(fromPropertyList: dictionary, format: format, options: 0)
+}
+let rp: [String: Any] = ["public_key": Data(repeating: 1, count: 32), "private_key": Data(repeating: 2, count: 32), "identifier": "test-host"]
+check(try AirLiftPolicy.pairingFormat(plist(rp)) == .remotePairing, "Remote pairing XML")
+check(try AirLiftPolicy.pairingFormat(plist(rp, format: .binary)) == .remotePairing, "Remote pairing binary")
+var lockdown: [String: Any] = ["HostID": "host", "SystemBUID": "buid", "WiFiMACAddress": "00:00:00:00:00:00"]
+for key in ["DeviceCertificate", "HostPrivateKey", "HostCertificate", "RootPrivateKey", "RootCertificate"] { lockdown[key] = Data([1, 2, 3]) }
+check(try AirLiftPolicy.pairingFormat(plist(lockdown)) == .lockdown, "Lockdown record structure")
+rejects({ _ = try AirLiftPolicy.pairingFormat(Data()) }, "Reject empty pairing")
+rejects({ _ = try AirLiftPolicy.pairingFormat(Data("not plist".utf8)) }, "Reject invalid plist")
+rejects({ _ = try AirLiftPolicy.pairingFormat(plist(["hello": "world"])) }, "Reject unrelated plist")
+var invalid = rp
+invalid["private_key"] = Data(repeating: 1, count: 31)
+rejects({ _ = try AirLiftPolicy.pairingFormat(plist(invalid)) }, "Reject short private key")
+invalid = rp
+invalid.removeValue(forKey: "identifier")
+rejects({ _ = try AirLiftPolicy.pairingFormat(plist(invalid)) }, "Reject missing identifier")
+lockdown.removeValue(forKey: "HostPrivateKey")
+rejects({ _ = try AirLiftPolicy.pairingFormat(plist(lockdown)) }, "Reject incomplete lockdown record")
+rejects({ _ = try AirLiftPolicy.pairingFormat(Data(repeating: 0, count: AirLiftPolicy.maximumPairingBytes + 1)) }, "Reject huge pairing")
+
+for path in ["/var/mobile/Documents", "/var/mobile/Documents/5013", "/var/mobile/Library/Caches", "/var/mobile/Library/Caches/test", "/var/mobile/Containers/Data/Application/UUID/Documents"] {
+    check(try AirLiftPolicy.targetDirectory(path) == path, "Allow bounded target")
+}
+check(try AirLiftPolicy.targetDirectory("/private/var/mobile/Documents/test") == "/var/mobile/Documents/test", "Canonical private var alias")
+for path in ["/", "/var", "/var/mobile", "/var/mobile/DocumentsX/test", "/var/mobile/Documents/../Library", "/var/mobile/Documents//x", "/var/mobile/Documents/./x", "/var/mobile/Documents/x/", "/var/mobile/Documents/x\0y", "/var/mobile/Documents/a\\b", "/var/mobile/Library/SMS", "/var/mobile/Containers/Shared/AppGroup/x", "relative/path"] {
+    rejects({ _ = try AirLiftPolicy.targetDirectory(path) }, "Reject unsafe/out-of-scope target \(path)")
+}
+let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("5013-pair-test-\(UUID().uuidString)")
+try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: temporary) }
+let file = temporary.appendingPathComponent("pair.plist")
+try plist(rp).write(to: file)
+check(try AirLiftPolicy.readPairing(at: file) == plist(rp), "Bounded file import")
+try Data(repeating: 1, count: AirLiftPolicy.maximumPairingBytes + 1).write(to: file)
+rejects({ _ = try AirLiftPolicy.readPairing(at: file) }, "Reject oversized file before parse")
+let payload = Data(repeating: 65, count: 150_000)
+try payload.write(to: file)
+check(try AirLiftPolicy.readBounded(at: file, maximumBytes: payload.count) == payload, "Multiple chunks preserve all source bytes at exact limit")
+rejects({ _ = try AirLiftPolicy.readBounded(at: file, maximumBytes: payload.count - 1) }, "Reject source growth rather than silently truncate")
+let link = temporary.appendingPathComponent("link")
+try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: file.path)
+#if canImport(Darwin)
+rejects({ _ = try AirLiftPolicy.readBounded(at: link, maximumBytes: payload.count) }, "Do not follow substituted symlinks")
+#endif
+print("PASS: \(checks) AirLift validation checks")

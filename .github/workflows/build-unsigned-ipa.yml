@@ -1,0 +1,203 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main, 'codex/5013-build-test-*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # macos-15 is an arm64 hosted image and may remain queued during capacity
+    # spikes. The Intel image avoids that arm64 queue while still compiling
+    # the iphoneos arm64 target.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select installed Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' | sort -V | tail -n 1)"
+          if [[ -z "$XCODE_APP" ]]; then
+            XCODE_APP="$(find /Applications -maxdepth 1 -type d -name 'Xcode*.app' | sort -V | tail -n 1)"
+          fi
+          test -n "$XCODE_APP"
+          echo "DEVELOPER_DIR=$XCODE_APP/Contents/Developer" >> "$GITHUB_ENV"
+          "$XCODE_APP/Contents/Developer/usr/bin/xcodebuild" -version
+
+      - name: Restore pinned AirLift native library
+        timeout-minutes: 5
+        run: python3 scripts/fetch_airlift.py
+
+      - name: Show Xcode and scheme
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project ThreeOneOSSix.xcodeproj
+
+      - name: Release cleanup policy tests
+        run: |
+          node Tests/verify_release_cleanup.cjs
+          python3 Tests/verify_command_timeout.py
+          python3 Tests/verify_dock_fixture_runner.py
+
+      - name: Policy tests
+        run: |
+          bash Tests/run_policy_tests.sh
+          bash Tests/run_patch_tests.sh
+
+      - name: Compile public update verification
+        run: |
+          cp Tests/verify_update_e2e.swift.txt "$RUNNER_TEMP/update-e2e-main.swift"
+          swiftc -O -parse-as-library -swift-version 5 \
+            ThreeOneOSSix/helpers/AppUpdateChecker.swift "$RUNNER_TEMP/update-e2e-main.swift" \
+            -o "$RUNNER_TEMP/update-e2e"
+
+      - name: Log responsiveness tests
+        timeout-minutes: 3
+        run: python3 Tests/run_log_responsiveness_tests.py
+
+      - name: AirLift pairing and path validation tests
+        timeout-minutes: 3
+        run: python3 Tests/run_airlift_tests.py
+
+      - name: Shared document and scan regression tests
+        timeout-minutes: 3
+        run: python3 Tests/run_external_document_tests.py
+
+      - name: Plain-text editor regression tests
+        timeout-minutes: 3
+        run: python3 Tests/run_text_file_tests.py
+
+      - name: Backup identity and SQLite family regression tests
+        timeout-minutes: 5
+        run: |
+          python3 Tests/run_backup_identity_tests.py
+          python3 Tests/run_sqlite_family_tests.py
+
+      - name: Grant and file-layer regression tests
+        timeout-minutes: 5
+        run: |
+          bash Tests/run_grant_tests.sh
+          python3 Tests/run_native_grant_tests.py
+          python3 Tests/run_file_layer_tests.py
+
+      - name: Build
+        run: |
+          xcodebuild -project ThreeOneOSSix.xcodeproj -scheme "ATH ELITE" \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Dock scroll layout tests
+        timeout-minutes: 12
+        env:
+          DOCK_TEST_OUTPUT: ${{ runner.temp }}/dock-layout
+        run: bash Tests/run_dock_layout_tests.sh
+
+      - name: Upload dock layout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dock-layout-evidence
+          path: ${{ runner.temp }}/dock-layout
+          if-no-files-found: ignore
+
+      - name: Verify optional AirLift runtime packaging
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/ATH ELITE.app"
+          RUNTIME="$APP/Frameworks/AirliftRuntime.framework/AirliftRuntime"
+          test -f "$RUNTIME"
+          if xcrun otool -L "$APP/5013" | grep -q AirliftRuntime; then
+            echo "AirLift must be loaded on demand; a linked iOS-18 dependency breaks older systems." >&2
+            exit 1
+          fi
+          xcrun nm -gU "$APP/5013" | grep ' _ALGetGrappaToken$'
+          xcrun nm -gU "$RUNTIME" | grep ' _al_exploit_run$'
+          xcrun nm -gU "$RUNTIME" | grep ' _al_exploit_write_dir$'
+
+      - name: Package unsigned IPA
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/ATH ELITE.app"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          mkdir Payload
+          cp -R "$APP" Payload/
+          IPA_NAME="ATH-ELITE-${VERSION}-unsigned.ipa"
+          zip -qry "$IPA_NAME" Payload
+          SHA256=$(shasum -a 256 "$IPA_NAME" | awk '{print $1}')
+          echo "$SHA256  $IPA_NAME"
+          echo "IPA=${IPA_NAME}" >> "$GITHUB_ENV"
+          echo "IPA_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "IPA_BUILD=${BUILD}" >> "$GITHUB_ENV"
+          echo "IPA_SHA256=${SHA256}" >> "$GITHUB_ENV"
+
+      # This localized error key is introduced by the v9 compatibility reader.
+      - name: Verify artifact matches source
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/ATH ELITE.app"
+          SENTINEL="patch.error.unsupported_features"
+          COUNT=$(strings "$APP/5013" | grep -cF "$SENTINEL" || true)
+          if [[ "$COUNT" -lt 1 ]]; then
+            echo "FAIL: release artifact missing source sentinel '$SENTINEL'" >&2
+            echo "The packaged binary does not match the current source tree." >&2
+            exit 1
+          fi
+          echo "artifact sentinel OK (count=$COUNT)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ATH-ELITE-unsigned-ipa
+          path: "ATH-ELITE-*-unsigned.ipa"
+
+      - name: Create or Update GitHub Release
+        id: release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', env.IPA_VERSION) }}
+          target_commitish: ${{ github.sha }}
+          name: ATH ELITE v${{ env.IPA_VERSION }} (Build ${{ env.IPA_BUILD }})
+          body: |
+            ## ATH ELITE v${{ env.IPA_VERSION }} (Build ${{ env.IPA_BUILD }})
+
+            - **Giao diện & Icon**: Nâng cấp thiết kế Liquid Glass toàn ứng dụng cùng biểu tượng ứng dụng 3D Liquid Glass mới.
+            - **Tính năng & Tuỳ biến**: Thêm Thư viện Âm thanh Ứng dụng (App Audio Library), hỗ trợ iOS 16.0–16.7.x (MHA), kiểm tra trực tiếp tunnel AirLift/pairing và cổng bảo vệ thiết bị chưa hỗ trợ.
+            - **Quét & Cấp quyền Sandbox**: Tự động lọc bỏ app đã xoá, nhận diện live app mới cài/cài lại từ container-manager & ổ đĩa, tự động làm mới khi quay lại ứng dụng và sửa lỗi cấp quyền sandbox khi mở thư mục.
+            - **Cập nhật**: Kiểm tra và tải bản phát hành tại `quangbaong/app5013`.
+            - **Bundle ID**: `bannei.id.vn` · **App Group**: `group.bannei.id.vn`
+            - **IPA unsigned**: `${{ env.IPA }}`
+            - **SHA-256**: `${{ env.IPA_SHA256 }}`
+          files: |
+            ${{ env.IPA }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Remove older releases after verified upload
+        # Ordinary main builds retain older downloadable releases. Only an
+        # explicit version-tag release may prune them after verified upload.
+        if: steps.release.outcome == 'success' && startsWith(github.ref, 'refs/tags/')
+        uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', env.IPA_VERSION) }}
+          RELEASE_ASSET: ${{ env.IPA }}
+          RELEASE_SHA256: ${{ env.IPA_SHA256 }}
+        with:
+          script: |
+            const prune = require('./scripts/prune_old_releases.cjs');
+            await prune({
+              github, context, core,
+              tag: process.env.RELEASE_TAG,
+              assetName: process.env.RELEASE_ASSET,
+              expectedDigest: process.env.RELEASE_SHA256
+            });

@@ -1,0 +1,144 @@
+import Foundation
+import Dispatch
+
+let fm = FileManager.default
+let testRoot = fm.temporaryDirectory.appendingPathComponent("5013-container-cache-\(UUID())", isDirectory: true)
+try fm.createDirectory(at: testRoot, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: testRoot) }
+
+func identity(at path: String) -> ContainerPathCache.Identity? {
+    guard let attributes = try? fm.attributesOfItem(atPath: path),
+          attributes[.type] as? FileAttributeType == .typeDirectory,
+          let device = attributes[.systemNumber] as? NSNumber,
+          let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+    return ContainerPathCache.Identity(device: device.uint64Value, inode: inode.uint64Value)
+}
+
+func validate(_ path: String, _ expected: ContainerPathCache.Identity) -> Bool {
+    identity(at: path) == expected
+}
+
+let cache = ContainerPathCache()
+let bundleID = "com.example.cached"
+let container = testRoot.appendingPathComponent("container", isDirectory: true)
+try fm.createDirectory(at: container, withIntermediateDirectories: false)
+let originalIdentity = identity(at: container.path)!
+var checks = 0
+func expect(_ condition: Bool, _ message: String) {
+    precondition(condition, message)
+    checks += 1
+}
+
+var validations = 0
+expect(cache.path(for: bundleID) { _, _ in validations += 1; return true } == nil,
+       "An unresolved bundle must miss")
+expect(validations == 0, "A cache miss must not acquire sandbox access")
+cache.store(bundleID: bundleID, path: container.path, identity: originalIdentity)
+for _ in 0..<3 {
+    expect(cache.path(for: bundleID, validate: validate) == container.path,
+           "Repeated patch/restore lookups should reuse a valid mapping")
+}
+
+let persistentURL = testRoot.appendingPathComponent("container-paths.plist")
+let persistentCache = ContainerPathCache(persistenceURL: persistentURL)
+persistentCache.store(
+    bundleID: bundleID,
+    path: container.path,
+    identity: originalIdentity,
+    persist: true
+)
+let relaunchedCache = ContainerPathCache(persistenceURL: persistentURL)
+expect(relaunchedCache.path(for: bundleID, validate: validate) == container.path,
+       "A validated mapping should survive process relaunch")
+
+// Reinstall can select a new UUID while the old directory is still present.
+let reinstalled = testRoot.appendingPathComponent("reinstalled", isDirectory: true)
+try fm.createDirectory(at: reinstalled, withIntermediateDirectories: false)
+var staleValidations = 0
+expect(cache.path(for: bundleID, currentPath: reinstalled.path) { _, _ in
+    staleValidations += 1
+    return true
+} == nil, "A live new mapping rejects a still-existing old container")
+expect(staleValidations == 0, "A stale container must not acquire a fresh token")
+expect(identity(at: container.path) == originalIdentity,
+       "The stale fixture really still exists with its original inode")
+cache.store(bundleID: bundleID, path: reinstalled.path, identity: identity(at: reinstalled.path)!)
+expect(cache.path(for: bundleID, currentPath: reinstalled.path, validate: validate) == reinstalled.path,
+       "The new live mapping can be cached and read")
+cache.store(bundleID: bundleID, path: container.path, identity: originalIdentity)
+
+// Keep the old directory alive while creating a replacement at the same path:
+// this guarantees a different inode instead of depending on inode reuse timing.
+let previous = testRoot.appendingPathComponent("previous", isDirectory: true)
+try fm.moveItem(at: container, to: previous)
+try fm.createDirectory(at: container, withIntermediateDirectories: false)
+let replacementIdentity = identity(at: container.path)!
+expect(replacementIdentity != originalIdentity, "Replacement fixture needs a new identity")
+expect(cache.path(for: bundleID, validate: validate) == nil,
+       "A replaced container must be re-resolved")
+expect(relaunchedCache.path(for: bundleID, validate: validate) == nil,
+       "A persisted mapping must reject a replaced container after relaunch")
+let cacheAfterReplacement = ContainerPathCache(persistenceURL: persistentURL)
+expect(cacheAfterReplacement.path(for: bundleID, validate: validate) == nil,
+       "Invalidated persisted mappings must stay evicted after relaunch")
+expect(cache.path(for: bundleID) { _, _ in fatalError("Invalid entry was not evicted") } == nil,
+       "Invalid mappings must be removed")
+
+cache.store(bundleID: bundleID, path: container.path, identity: replacementIdentity)
+try fm.removeItem(at: container)
+expect(cache.path(for: bundleID, validate: validate) == nil,
+       "An uninstalled container must be re-resolved")
+
+// A symlink to the original directory must not masquerade as that directory.
+cache.store(bundleID: bundleID, path: container.path, identity: originalIdentity)
+try fm.createSymbolicLink(at: container, withDestinationURL: previous)
+expect(cache.path(for: bundleID, validate: validate) == nil,
+       "Symlinks must not pass directory identity validation")
+try fm.removeItem(at: container)
+
+cache.store(bundleID: bundleID, path: previous.path, identity: originalIdentity)
+cache.store(bundleID: "com.example.other", path: previous.path, identity: originalIdentity)
+cache.removeAll()
+expect(cache.path(for: bundleID, validate: validate) == nil, "Explicit refresh clears mappings")
+expect(cache.path(for: "com.example.other", validate: validate) == nil,
+       "Refresh must clear every bundle")
+
+persistentCache.removeAll()
+let refreshedPersistentCache = ContainerPathCache(persistenceURL: persistentURL)
+expect(refreshedPersistentCache.path(for: bundleID, validate: validate) == nil,
+       "Explicit refresh clears persistent mappings")
+
+// The validator can be slow (sandbox access). Replace/refresh while it is in
+// flight, including a replacement with identical values: only the token changes.
+final class LookupResult {
+    private let lock = NSLock()
+    private var value: String?
+    func set(_ value: String?) { lock.lock(); defer { lock.unlock() }; self.value = value }
+    func get() -> String? { lock.lock(); defer { lock.unlock() }; return value }
+}
+for returnsValid in [false, true] {
+    for refreshes in [false, true] {
+        cache.store(bundleID: bundleID, path: previous.path, identity: originalIdentity)
+        let started = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let result = LookupResult()
+        DispatchQueue.global().async {
+            result.set(cache.path(for: bundleID) { _, _ in
+                started.signal()
+                precondition(proceed.wait(timeout: .now() + 5) == .success)
+                return returnsValid
+            })
+            done.signal()
+        }
+        precondition(started.wait(timeout: .now() + 5) == .success)
+        if refreshes { cache.removeAll() }
+        cache.store(bundleID: bundleID, path: previous.path, identity: originalIdentity)
+        proceed.signal()
+        precondition(done.wait(timeout: .now() + 5) == .success)
+        expect(result.get() == nil, "An in-flight stale lookup must not return its old mapping")
+        expect(cache.path(for: bundleID, validate: validate) == previous.path,
+               "An in-flight lookup must not evict a newer mapping")
+    }
+}
+print("PASS: container path cache (\(checks) checks)")

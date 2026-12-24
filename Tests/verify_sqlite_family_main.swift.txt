@@ -1,0 +1,337 @@
+import Foundation
+import Darwin
+
+// Compile the production FileManagerService unchanged. These adapters only
+// supply app-global backup/archive dependencies; the operations under test
+// use real temporary directories and a database/WAL made by Python's SQLite.
+enum BackupFeature { case file }
+final class BackupCenter {
+    static let shared = BackupCenter()
+    static var calls = 0
+    func createVersionSnapshot(target: URL, feature: BackupFeature, reason: String) throws {
+        Self.calls += 1
+    }
+}
+enum FileReplacementError: Error {
+    case sourceMissing, sourceIsDirectory, sourceTooLarge, symbolicLinkUnsupported, replacementFailed
+}
+struct FileReplacementResult { let byteCount: Int64 }
+enum FileReplacementService {
+    static var calls = 0
+    static func replace(target: URL, with source: URL, fileManager: FileManager) throws -> FileReplacementResult {
+        calls += 1
+        let data = try Data(contentsOf: source)
+        try data.write(to: target, options: .atomic)
+        return FileReplacementResult(byteCount: Int64(data.count))
+    }
+}
+struct ZIPArchiveWriteResult { let entryCount: Int; let sourceBytes: Int64 }
+enum ZIPArchiveWriterError: Error {
+    case symbolicLinkUnsupported, emptySelection, invalidSource, duplicateEntry, archiveTooLarge, writeFailed
+}
+enum ZIPArchiveWriter {
+    static func write(items: [URL], to: URL, fileManager: FileManager) throws -> ZIPArchiveWriteResult {
+        fatalError("Archive writer is outside the SQLite-family fixture")
+    }
+}
+enum ZIPArchiveExtractorError: Error {
+    case symbolicLinkUnsupported, invalidArchive, insufficientSpace, extractionFailed
+}
+struct ZIPArchiveExtractionResult {}
+enum ZIPArchiveExtractor {
+    static func extract(archiveURL: URL, into: URL, fileManager: FileManager) throws -> ZIPArchiveExtractionResult {
+        fatalError("Archive extraction is outside the SQLite-family fixture")
+    }
+}
+
+// Exercise the production cross-volume fallback without depending on a
+// second mounted volume or an actual concurrent filesystem writer.
+private final class FailingMoveFileManager: FileManager, @unchecked Sendable {
+    enum Failure { case destinationAppears, partialSourceCleanup }
+    let source: URL
+    let destination: URL
+    let failure: Failure
+    private var initialMove = true
+
+    init(source: URL, destination: URL, failure: Failure) {
+        self.source = source
+        self.destination = destination
+        self.failure = failure
+        super.init()
+    }
+
+    override func moveItem(at sourceURL: URL, to destinationURL: URL) throws {
+        if initialMove && sourceURL.standardizedFileURL.path == source.standardizedFileURL.path &&
+            destinationURL.standardizedFileURL.path == destination.standardizedFileURL.path {
+            initialMove = false
+            if failure == .destinationAppears {
+                try Data("another writer".utf8).write(to: destination)
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EXDEV))
+        }
+        try super.moveItem(at: sourceURL, to: destinationURL)
+    }
+
+    override func removeItem(at url: URL) throws {
+        if failure == .partialSourceCleanup && url.standardizedFileURL.path == source.standardizedFileURL.path {
+            try super.removeItem(at: source.appendingPathComponent("first.txt"))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+        }
+        try super.removeItem(at: url)
+    }
+}
+
+@main
+struct SQLiteFamilyTests {
+    private static var assertions = 0
+    private static let manager = FileManager.default
+    private static var root: URL!
+    private static var databaseBytes = Data()
+    private static var walBytes = Data()
+    private static var shmBytes = Data()
+
+    private static func expect(_ condition: Bool, _ message: String) {
+        guard condition else { fatalError("FAIL: " + message) }
+        assertions += 1
+    }
+
+    private static func directory(_ name: String) throws -> URL {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        try manager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @discardableResult
+    private static func database(in directory: URL, named name: String = "database.sqlite", companions: [String] = []) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try databaseBytes.write(to: url)
+        for suffix in companions {
+            let data = suffix == "-wal" ? walBytes : (suffix == "-shm" ? shmBytes : Data("rollback journal".utf8))
+            try data.write(to: URL(fileURLWithPath: url.path + suffix))
+        }
+        return url
+    }
+
+    private static func tree() throws -> [String: Data] {
+        var result: [String: Data] = [:]
+        guard let entries = manager.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            fatalError("Cannot inspect fixture directory")
+        }
+        for case let url as URL in entries {
+            let relative = String(url.path.dropFirst(root.path.count + 1))
+            let info = try url.resourceValues(forKeys: [.isDirectoryKey])
+            if info.isDirectory == true {
+                result[relative + "/"] = Data()
+            } else {
+                result[relative] = try Data(contentsOf: url)
+            }
+        }
+        return result
+    }
+
+    private static func refuses(_ label: String, _ operation: () throws -> Void) throws {
+        let before = try tree()
+        let backups = BackupCenter.calls
+        let replacements = FileReplacementService.calls
+        do {
+            try operation()
+            fatalError("FAIL: unsafe operation succeeded: " + label)
+        } catch FileManagerOperationError.sqliteFamilyRequiresFolder {
+            assertions += 1
+        } catch {
+            fatalError("FAIL: wrong error for \(label): \(error)")
+        }
+        let after = try tree()
+        expect(after == before, label + " leaves all source/destination bytes and names unchanged")
+        expect(BackupCenter.calls == backups && FileReplacementService.calls == replacements,
+               label + " refuses before backup/replacement side effects")
+    }
+
+    static func main() throws {
+        guard CommandLine.arguments.count == 3 else { fatalError("Pass seed database and work-directory paths") }
+        let seed = URL(fileURLWithPath: CommandLine.arguments[1])
+        root = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        databaseBytes = try Data(contentsOf: seed)
+        walBytes = try Data(contentsOf: URL(fileURLWithPath: seed.path + "-wal"))
+        shmBytes = try Data(contentsOf: URL(fileURLWithPath: seed.path + "-shm"))
+        expect(databaseBytes.starts(with: Data("SQLite format 3\0".utf8)) && !walBytes.isEmpty && !shmBytes.isEmpty,
+               "runner supplies a real SQLite database with live WAL/SHM")
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sourceDirectory = try directory("source" + suffix)
+            let source = try database(in: sourceDirectory, companions: [suffix])
+            let destination = try directory("destination" + suffix)
+            try refuses("copy a database with " + suffix) {
+                _ = try FileManagerService.transferItem(at: source, into: destination, mode: .copy, conflictPolicy: .fail)
+            }
+            try refuses("move a database with " + suffix) {
+                _ = try FileManagerService.transferItem(at: source, into: destination, mode: .move, conflictPolicy: .fail)
+            }
+            try refuses("rename a database with " + suffix) {
+                _ = try FileManagerService.renameItem(at: source, to: "renamed.sqlite")
+            }
+            try refuses("import a database with " + suffix) {
+                _ = try FileManagerService.importFile(source, into: destination, replaceExisting: false)
+            }
+            try refuses("delete a database with " + suffix) {
+                try FileManagerService.deleteItem(at: source)
+            }
+
+            let sidecar = URL(fileURLWithPath: source.path + suffix)
+            try refuses("copy a known sidecar " + suffix) {
+                _ = try FileManagerService.transferItem(at: sidecar, into: destination, mode: .copy, conflictPolicy: .fail)
+            }
+            try refuses("move a known sidecar " + suffix) {
+                _ = try FileManagerService.transferItem(at: sidecar, into: destination, mode: .move, conflictPolicy: .fail)
+            }
+            try refuses("rename a known sidecar " + suffix) {
+                _ = try FileManagerService.renameItem(at: sidecar, to: "renamed-sidecar")
+            }
+            try refuses("import a known sidecar " + suffix) {
+                _ = try FileManagerService.importFile(sidecar, into: destination, replaceExisting: false)
+            }
+            try refuses("delete a known sidecar " + suffix) {
+                try FileManagerService.deleteItem(at: sidecar)
+            }
+
+            let existing = try database(in: destination)
+            let existingBytes = try Data(contentsOf: existing)
+            try refuses("Keep Both cannot rename only the database " + suffix) {
+                _ = try FileManagerService.transferItem(at: source, into: destination, mode: .copy, conflictPolicy: .keepBoth)
+            }
+            expect(try Data(contentsOf: existing) == existingBytes, "Keep Both retains the existing database")
+        }
+
+        let standaloneDirectory = try directory("standalone")
+        let standalone = try database(in: standaloneDirectory)
+        let keepBothDestination = try directory("keep-both-orphan")
+        _ = try database(in: keepBothDestination)
+        try walBytes.write(to: keepBothDestination.appendingPathComponent("database 2.sqlite-wal"))
+        try refuses("Keep Both checks the chosen destination for orphan companions") {
+            _ = try FileManagerService.transferItem(at: standalone, into: keepBothDestination, mode: .copy, conflictPolicy: .keepBoth)
+        }
+        let extensionless = try database(in: directory("extensionless"), named: "database", companions: ["-wal"])
+        try refuses("database headers are detected without a .sqlite suffix") {
+            _ = try FileManagerService.renameItem(at: extensionless, to: "renamed")
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let orphanDestination = try directory("orphan" + suffix)
+            try Data("orphan".utf8).write(to: orphanDestination.appendingPathComponent("database.sqlite" + suffix))
+            try refuses("incoming database cannot attach to orphan destination " + suffix) {
+                _ = try FileManagerService.transferItem(at: standalone, into: orphanDestination, mode: .copy, conflictPolicy: .fail)
+            }
+            try refuses("imported database cannot attach to orphan destination " + suffix) {
+                _ = try FileManagerService.importFile(standalone, into: orphanDestination, replaceExisting: false)
+            }
+
+            let protectedDestination = try directory("protected-destination" + suffix)
+            _ = try database(in: protectedDestination)
+            let loose = try directory("loose" + suffix).appendingPathComponent("database.sqlite" + suffix)
+            try Data("ordinary source bytes".utf8).write(to: loose)
+            try refuses("loose sidecar cannot attach to a destination database " + suffix) {
+                _ = try FileManagerService.transferItem(at: loose, into: protectedDestination, mode: .copy, conflictPolicy: .fail)
+            }
+            try refuses("loose sidecar import cannot attach to a destination database " + suffix) {
+                _ = try FileManagerService.importFile(loose, into: protectedDestination, replaceExisting: false)
+            }
+            let text = protectedDestination.appendingPathComponent("notes.txt")
+            try Data("notes".utf8).write(to: text)
+            try refuses("rename cannot create a database companion " + suffix) {
+                _ = try FileManagerService.renameItem(at: text, to: "database.sqlite" + suffix)
+            }
+            try refuses("new file cannot create a database companion " + suffix) {
+                _ = try FileManagerService.createFile(named: "database.sqlite" + suffix, in: protectedDestination)
+            }
+            try refuses("new folder cannot create a database companion " + suffix) {
+                _ = try FileManagerService.createFolder(named: "database.sqlite" + suffix, in: protectedDestination)
+            }
+        }
+
+        let replacingDirectory = try directory("replace-family")
+        _ = try database(in: replacingDirectory, companions: ["-wal"])
+        let incoming = try directory("incoming-text").appendingPathComponent("database.sqlite")
+        try Data("plain text replacement".utf8).write(to: incoming)
+        try refuses("replace cannot leave a known destination family split") {
+            _ = try FileManagerService.transferItem(at: incoming, into: replacingDirectory, mode: .copy, conflictPolicy: .replace)
+        }
+        try refuses("import replacement cannot leave a known destination family split") {
+            _ = try FileManagerService.importFile(incoming, into: replacingDirectory, replaceExisting: true)
+        }
+
+        // An extension/suffix alone proves nothing. Ordinary text with these
+        // names remains usable when no header-verified database is involved.
+        let ordinary = try directory("ordinary")
+        let fake = ordinary.appendingPathComponent("fake.sqlite")
+        let fakeSidecar = ordinary.appendingPathComponent("fake.sqlite-wal")
+        try Data("not a database".utf8).write(to: fake)
+        try Data("ordinary sidecar-looking name".utf8).write(to: fakeSidecar)
+        let ordinaryDestination = try directory("ordinary-destination")
+        _ = try FileManagerService.transferItem(at: fake, into: ordinaryDestination, mode: .copy, conflictPolicy: .fail)
+        _ = try FileManagerService.importFile(fakeSidecar, into: ordinaryDestination, replaceExisting: false)
+        _ = try FileManagerService.renameItem(at: fake, to: "renamed.sqlite")
+        _ = try FileManagerService.createFile(named: "renamed.sqlite-shm", in: ordinary)
+        expect(try Data(contentsOf: ordinaryDestination.appendingPathComponent("fake.sqlite")) == Data("not a database".utf8),
+               "a .sqlite extension does not classify arbitrary text as SQLite")
+
+        let safeDestination = try directory("safe-destination")
+        let safeCopy = try FileManagerService.transferItem(at: standalone, into: safeDestination, mode: .copy, conflictPolicy: .fail)
+        expect(try Data(contentsOf: safeCopy.destinationURL) == databaseBytes, "standalone SQLite databases can be copied")
+        _ = try FileManagerService.renameItem(at: safeCopy.destinationURL, to: "renamed.sqlite")
+
+        // The containing folder is the supported family-transfer unit. The
+        // Python runner opens this exact copy and queries its committed row.
+        let wholeSource = try directory("whole-source")
+        _ = try database(in: wholeSource, named: "data.sqlite", companions: ["-wal", "-shm"])
+        let wholeDestination = try directory("whole-destination")
+        let whole = try FileManagerService.transferItem(at: wholeSource, into: wholeDestination, mode: .copy, conflictPolicy: .fail)
+        expect(manager.fileExists(atPath: whole.destinationURL.appendingPathComponent("data.sqlite-wal").path),
+               "whole-folder copy retains the database family")
+        expect(BackupCenter.calls == 0 && FileReplacementService.calls == 0,
+               "unsafe tests never reached app-global backup/replacement adapters")
+
+        let ordinaryDelete = ordinary.appendingPathComponent("renamed.sqlite")
+        try FileManagerService.deleteItem(at: ordinaryDelete)
+        expect(!manager.fileExists(atPath: ordinaryDelete.path), "ordinary files can still be deleted")
+        expect(BackupCenter.calls == 1, "deleting an ordinary regular file creates its mandatory snapshot")
+        try FileManagerService.deleteItem(at: safeDestination.appendingPathComponent("renamed.sqlite"))
+        expect(BackupCenter.calls == 2, "deleting a standalone database still creates its mandatory snapshot")
+
+        let collisionSource = try directory("move-collision-source").appendingPathComponent("notes.txt")
+        try Data("source notes".utf8).write(to: collisionSource)
+        let collisionDirectory = try directory("move-collision-destination")
+        let collisionDestination = collisionDirectory.appendingPathComponent("notes.txt")
+        let collisionManager = FailingMoveFileManager(
+            source: collisionSource, destination: collisionDestination, failure: .destinationAppears
+        )
+        do {
+            _ = try FileManagerService.transferItem(at: collisionSource, into: collisionDirectory,
+                                                    mode: .move, conflictPolicy: .fail, fileManager: collisionManager)
+            fatalError("FAIL: a destination collision must fail the move")
+        } catch FileManagerOperationError.cannotMove { assertions += 1 }
+        expect(try Data(contentsOf: collisionSource) == Data("source notes".utf8),
+               "a failed fallback copy preserves the source")
+        expect(try Data(contentsOf: collisionDestination) == Data("another writer".utf8),
+               "a failed fallback copy does not remove another writer's destination")
+
+        let cleanupSource = try directory("move-cleanup-source")
+        try Data("first".utf8).write(to: cleanupSource.appendingPathComponent("first.txt"))
+        try Data("second".utf8).write(to: cleanupSource.appendingPathComponent("second.txt"))
+        let cleanupDirectory = try directory("move-cleanup-destination")
+        let cleanupDestination = cleanupDirectory.appendingPathComponent(cleanupSource.lastPathComponent)
+        let cleanupManager = FailingMoveFileManager(
+            source: cleanupSource, destination: cleanupDestination, failure: .partialSourceCleanup
+        )
+        do {
+            _ = try FileManagerService.transferItem(at: cleanupSource, into: cleanupDirectory,
+                                                    mode: .move, conflictPolicy: .fail, fileManager: cleanupManager)
+            fatalError("FAIL: a source cleanup failure must be reported")
+        } catch FileManagerOperationError.cannotMove { assertions += 1 }
+        expect(!manager.fileExists(atPath: cleanupSource.appendingPathComponent("first.txt").path),
+               "the fixture injects a partially removed source folder")
+        expect(try Data(contentsOf: cleanupDestination.appendingPathComponent("first.txt")) == Data("first".utf8) &&
+               Data(contentsOf: cleanupDestination.appendingPathComponent("second.txt")) == Data("second".utf8),
+               "a partial source cleanup preserves the complete destination copy")
+        print("PASS: \(assertions) production SQLite-family preflight assertions")
+    }
+}

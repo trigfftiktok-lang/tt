@@ -1,0 +1,377 @@
+import Foundation
+import CryptoKit
+import Darwin
+
+setbuf(stdout, nil)
+
+func expectFailure(_ label: String, _ operation: () throws -> Void) {
+    do {
+        try operation()
+    } catch { return }
+    fatalError("Expected rejection: \(label)")
+}
+
+func mutated(_ data: Data, magic: String? = nil, _ change: (inout [String: Any]) -> Void) throws -> Data {
+    let headerSize = Data("5013PATCH\0".utf8).count
+    var plist = try PropertyListSerialization.propertyList(
+        from: Data(data.dropFirst(headerSize)), options: [], format: nil
+    ) as! [String: Any]
+    change(&plist)
+    var result = magic.map { Data($0.utf8) } ?? Data(data.prefix(headerSize))
+    result.append(try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0))
+    return result
+}
+
+let project = PatchProject(name: "Compatibility", rules: [
+    PatchRule(bundleID: "com.example.game", relativePath: "Documents/settings.bin",
+              replacementFilename: "settings.bin", replacementData: Data([0, 1, 2, 255]))
+])
+let workspaceTestRoot = FileManager.default.temporaryDirectory
+    .appendingPathComponent("5013-workspace-fingerprint-\(UUID())", isDirectory: true)
+try FileManager.default.createDirectory(at: workspaceTestRoot, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: workspaceTestRoot) }
+let workspace = try PatchWorkspaceService.createWorkspace(for: project, patchesRoot: workspaceTestRoot)
+let initiallyUnchanged = try PatchWorkspaceService.workspaceIsUnchanged(
+    for: project,
+    workspaceURL: workspace
+)
+precondition(initiallyUnchanged, "New workspaces should have a matching persisted fingerprint")
+let editedWorkspaceFile = workspace
+    .appendingPathComponent("com.example.game", isDirectory: true)
+    .appendingPathComponent("Documents/settings.bin")
+try Data([9, 8, 7, 6]).write(to: editedWorkspaceFile, options: .atomic)
+let detectsWorkspaceEdit = try PatchWorkspaceService.workspaceIsUnchanged(
+    for: project,
+    workspaceURL: workspace
+)
+precondition(!detectsWorkspaceEdit, "Workspace metadata changes must trigger synchronization")
+let editedWorkspaceProject = try PatchWorkspaceService.snapshot(
+    baseProject: project,
+    workspaceURL: workspace
+)
+precondition(editedWorkspaceProject.rules[0].replacementData == Data([9, 8, 7, 6]))
+let synchronizedWorkspace = try PatchWorkspaceService.workspaceIsUnchanged(
+    for: editedWorkspaceProject,
+    workspaceURL: workspace
+)
+precondition(synchronizedWorkspace, "Snapshot should refresh the persisted fingerprint")
+
+// Exercise the worker pool and more than one 64 KiB fingerprint batch using
+// only app-owned temporary files. Compare with the pre-batching wire format.
+func legacyWorkspaceFingerprint(_ root: URL) throws -> Data {
+    var entries: [(path: String, info: stat)] = []
+    // Match the original POSIX names, including their UTF-8 representation.
+    // NSURL enumeration can canonicalize /var aliases and Unicode names.
+    func collect(_ directoryPath: String, prefix: String) throws {
+        guard let directory = opendir(directoryPath) else { throw PatchPackageError.invalidProject }
+        defer { closedir(directory) }
+        while let entry = readdir(directory) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            if prefix.isEmpty && (name == ".5013-project.plist" || name == ".3106-project.plist") { continue }
+            let path = prefix.isEmpty ? name : prefix + "/" + name
+            let fullPath = (directoryPath as NSString).appendingPathComponent(name)
+            var info = stat()
+            precondition(lstat(fullPath, &info) == 0)
+            entries.append((path, info))
+            if info.st_mode & S_IFMT == S_IFDIR { try collect(fullPath, prefix: path) }
+        }
+    }
+    try collect(root.path, prefix: "")
+    var encoded = Data()
+    func appendInteger(_ value: UInt64) {
+        var value = value.littleEndian
+        withUnsafeBytes(of: &value) { encoded.append(contentsOf: $0) }
+    }
+    for entry in entries.sorted(by: { $0.path < $1.path }) {
+        let path = Data(entry.path.utf8)
+        appendInteger(UInt64(path.count))
+        encoded.append(path)
+        let info = entry.info
+        for value in [
+            UInt64(info.st_mode), UInt64(truncatingIfNeeded: info.st_dev),
+            UInt64(truncatingIfNeeded: info.st_ino), UInt64(max(0, info.st_size)),
+            UInt64(bitPattern: Int64(info.st_mtimespec.tv_sec)),
+            UInt64(bitPattern: Int64(info.st_mtimespec.tv_nsec)),
+            UInt64(bitPattern: Int64(info.st_ctimespec.tv_sec)),
+            UInt64(bitPattern: Int64(info.st_ctimespec.tv_nsec))
+        ] { appendInteger(value) }
+    }
+    precondition(encoded.count > 65_536, "Fixture must cross the hash batch boundary")
+    return Data(SHA256.hash(data: encoded))
+}
+
+let manyRules = (0..<640).map { index in
+    PatchRule(
+        bundleID: index.isMultiple(of: 2) ? "com.example.first" : "com.example.second",
+        relativePath: "Documents/Group\(index % 8)/file-\(index).bin",
+        replacementFilename: "file-\(index).bin",
+        replacementData: Data([UInt8(truncatingIfNeeded: index), UInt8(index % 7)])
+    )
+}
+let manyProject = PatchProject(
+    name: "Many files",
+    directories: [PatchDirectory(bundleID: "com.example.first", relativePath: "Documents/Thư mục trống")],
+    rules: manyRules
+)
+let manyWorkspace = try PatchWorkspaceService.createWorkspace(for: manyProject, patchesRoot: workspaceTestRoot)
+let manySnapshot = try PatchWorkspaceService.snapshot(baseProject: manyProject, workspaceURL: manyWorkspace)
+precondition(Set(manySnapshot.rules) == Set(manyRules), "Parallel reads and writes must preserve every payload and ID")
+precondition(manySnapshot.directories.contains(manyProject.directories[0]), "Preserve empty Unicode directories")
+let manifestData = try Data(contentsOf: manyWorkspace.appendingPathComponent(".5013-project.plist"))
+let manifest = try PropertyListSerialization.propertyList(from: manifestData, format: nil) as! [String: Any]
+let expectedFingerprint = try legacyWorkspaceFingerprint(manyWorkspace)
+precondition(manifest["workspaceFingerprint"] as? Data == expectedFingerprint, "Keep fingerprints compatible with existing manifests")
+let repeatSnapshot = try PatchWorkspaceService.snapshot(baseProject: manySnapshot, workspaceURL: manyWorkspace)
+precondition(repeatSnapshot.rules == manySnapshot.rules, "Repeated scans preserve ordering and IDs")
+let changedFile = manyWorkspace.appendingPathComponent("com.example.first/Documents/Group0/file-0.bin")
+let newPayload = Data([9, 7, 5, 3, 1])
+try newPayload.write(to: changedFile, options: .atomic)
+let manyUnchanged = try PatchWorkspaceService.workspaceIsUnchanged(for: manySnapshot, workspaceURL: manyWorkspace)
+precondition(!manyUnchanged, "Detect edits in a large workspace")
+let rescan = try PatchWorkspaceService.snapshot(baseProject: manySnapshot, workspaceURL: manyWorkspace)
+precondition(rescan.rules.first(where: { $0.id == manyRules[0].id })?.replacementData == newPayload)
+let workspaceLink = manyWorkspace.appendingPathComponent("com.example.first/Documents/linked.bin")
+try FileManager.default.createSymbolicLink(atPath: workspaceLink.path, withDestinationPath: changedFile.path)
+expectFailure("workspace snapshot rejects symlinks") {
+    _ = try PatchWorkspaceService.snapshot(baseProject: rescan, workspaceURL: manyWorkspace)
+}
+expectFailure("workspace fingerprint rejects symlinks") {
+    _ = try PatchWorkspaceService.workspaceIsUnchanged(for: rescan, workspaceURL: manyWorkspace)
+}
+print("PASS: large workspace payloads, stable IDs, legacy fingerprints and symlink rejection")
+
+let password = "test-password"
+for protected in [false, true] {
+    let encoded = try PatchPackageCodec.encodeNew(project: project, password: protected ? password : nil)
+    precondition(encoded.data.starts(with: Data("5013PATCH\0".utf8)))
+    let summary = try PatchPackageCodec.inspect(encoded.data)
+    precondition(summary.schemaVersion == 4)
+    let decoded = try PatchPackageCodec.decode(encoded.data, password: protected ? password : nil)
+    precondition(decoded.project == project)
+    let byKey = try PatchPackageCodec.decode(encoded.data, contentKey: encoded.contentKey)
+    precondition(byKey.project == project)
+    var changed = project
+    changed.name = "Edited"
+    let updated = try PatchPackageCodec.update(encoded.data, project: changed, contentKey: encoded.contentKey)
+    let updatedDecoded = try PatchPackageCodec.decode(updated, password: protected ? password : nil)
+    precondition(updatedDecoded.project == changed)
+    expectFailure("secure downgrade through update") {
+        _ = try PatchPackageCodec.update(encoded.data, project: project, contentKey: encoded.contentKey, schemaVersion: 3)
+    }
+
+    let downgraded = try mutated(encoded.data, magic: "3105PATCH\0") { $0["schemaVersion"] = 3 }
+    expectFailure("schema downgrade") { _ = try PatchPackageCodec.decode(downgraded, contentKey: encoded.contentKey) }
+    let modifiedID = try mutated(encoded.data) { $0["packageID"] = UUID().uuidString }
+    expectFailure("package identity") { _ = try PatchPackageCodec.decode(modifiedID, contentKey: encoded.contentKey) }
+    let modifiedCiphertext = try mutated(encoded.data) {
+        var payload = $0["encryptedPayload"] as! Data
+        payload[payload.count - 1] ^= 1
+        $0["encryptedPayload"] = payload
+    }
+    expectFailure("ciphertext") { _ = try PatchPackageCodec.decode(modifiedCiphertext, contentKey: encoded.contentKey) }
+    if protected {
+        expectFailure("wrong password") { _ = try PatchPackageCodec.decode(encoded.data, password: "wrong") }
+        let alteredKDF = try mutated(encoded.data) { $0["kdfIterations"] = 250_001 }
+        // Even a cached content key must authenticate KDF settings.
+        expectFailure("KDF metadata") { _ = try PatchPackageCodec.decode(alteredKDF, contentKey: encoded.contentKey) }
+    }
+}
+
+// Legacy wire format must remain readable and preserve schema on ordinary edits.
+for version in 1...3 {
+    let base = try PatchPackageCodec.encodeLegacyV1(project: project, password: password)
+    let legacy = try PatchPackageCodec.update(base.data, project: project, contentKey: base.contentKey, schemaVersion: version)
+    precondition(legacy.starts(with: Data("3105PATCH\0".utf8)))
+    let legacyDecoded = try PatchPackageCodec.decode(legacy, password: password)
+    precondition(legacyDecoded.project == project)
+    let edited = try PatchPackageCodec.update(legacy, project: project, contentKey: base.contentKey)
+    let editedSummary = try PatchPackageCodec.inspect(edited)
+    precondition(editedSummary.schemaVersion == version)
+    let upgraded = try PatchPackageCodec.update(legacy, project: project, contentKey: base.contentKey, schemaVersion: 4)
+    let upgradedDecoded = try PatchPackageCodec.decode(upgraded, password: password)
+    precondition(upgradedDecoded.project == project)
+
+    let imported = try PatchPackageCodec.normalizeImportedPackage(
+        legacy,
+        summary: try PatchPackageCodec.inspect(legacy),
+        decoded: legacyDecoded
+    )
+    precondition(imported.summary.schemaVersion == 4)
+    precondition(imported.data.starts(with: Data("5013PATCH\0".utf8)))
+    precondition(imported.decoded.project == project)
+}
+var privateProject = project
+privateProject.isPrivate = true
+expectFailure("private without password") {
+    _ = try PatchPackageCodec.encodeNew(project: privateProject, password: nil)
+}
+let privateEncoded = try PatchPackageCodec.encodeNew(project: privateProject, password: password)
+let privateDecoded = try PatchPackageCodec.decode(privateEncoded.data, password: password)
+precondition(privateDecoded.project == privateProject)
+print("PASS: secure package round trips, tampering, legacy compatibility and upgrades")
+
+
+// Independent fixture generated with Python AES-GCM/PBKDF2, not this codec.
+// It contains no private user data and exercises the observed v9 wire format.
+precondition(CommandLine.arguments.count == 2, "Pass the patch fixture directory")
+let legacy9URL = URL(fileURLWithPath: CommandLine.arguments[1])
+    .appendingPathComponent("legacy-v9-replace.3105")
+let legacy9Data = try Data(contentsOf: legacy9URL)
+let legacy9Summary = try PatchPackageCodec.inspect(legacy9Data)
+precondition(legacy9Summary.schemaVersion == 9 && legacy9Summary.isPasswordProtected)
+let legacy9Decoded = try PatchPackageCodec.decode(legacy9Data, password: password)
+precondition(legacy9Decoded.project.isPrivate)
+precondition(legacy9Decoded.project.rules.count == 2)
+precondition(legacy9Decoded.project.directories.count == 1)
+precondition(legacy9Decoded.project.rules[0].replacementData == Data([0, 1, 2, 255]))
+precondition(legacy9Decoded.project.rules[1].replacementData.isEmpty)
+let legacy9Cached = try PatchPackageCodec.decode(legacy9Data, contentKey: legacy9Decoded.contentKey)
+precondition(legacy9Cached.project == legacy9Decoded.project)
+expectFailure("v9 wrong password") { _ = try PatchPackageCodec.decode(legacy9Data, password: "wrong") }
+
+var legacy9Changed = legacy9Decoded.project
+legacy9Changed.name = "Edited v9"
+legacy9Changed.rules[0].replacementData = Data([9, 8, 7])
+let legacy9Edited = try PatchPackageCodec.update(
+    legacy9Data, project: legacy9Changed, contentKey: legacy9Decoded.contentKey
+)
+precondition(legacy9Edited.starts(with: Data("3105PATCH\0".utf8)))
+let legacy9EditedSummary = try PatchPackageCodec.inspect(legacy9Edited)
+precondition(legacy9EditedSummary.schemaVersion == 9)
+let legacy9EditedDecoded = try PatchPackageCodec.decode(legacy9Edited, password: password)
+precondition(legacy9EditedDecoded.project == legacy9Changed)
+expectFailure("v9 is not on the v1-v4 upgrade ladder") {
+    _ = try PatchPackageCodec.update(legacy9Data, project: legacy9Changed,
+                                    contentKey: legacy9Decoded.contentKey, schemaVersion: 4)
+}
+
+func expectPackageError(_ expected: PatchPackageError, _ operation: () throws -> Void) {
+    do { try operation() }
+    catch let error as PatchPackageError {
+        precondition(error == expected, "Unexpected error: \(error)")
+        return
+    } catch { fatalError("Unexpected error type: \(error)") }
+    fatalError("Expected rejection: \(expected)")
+}
+
+func changedLegacy9Project(_ change: (inout [String: Any]) -> Void) throws -> Data {
+    var envelope = try PropertyListSerialization.propertyList(
+        from: Data(legacy9Data.dropFirst(10)), options: [], format: nil
+    ) as! [String: Any]
+    let key = SymmetricKey(data: legacy9Decoded.contentKey)
+    let aad = Data("3105PATCH/v9/payload/\(legacy9Summary.packageID.uuidString)".utf8)
+    let box = try AES.GCM.SealedBox(combined: envelope["encryptedPayload"] as! Data)
+    let bytes = try AES.GCM.open(box, using: key, authenticating: aad)
+    var payload = try PropertyListSerialization.propertyList(from: bytes, options: [], format: nil) as! [String: Any]
+    var project = payload["project"] as! [String: Any]
+    change(&project)
+    payload["project"] = project
+    let updated = try PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)
+    envelope["encryptedPayload"] = try AES.GCM.seal(updated, using: key, authenticating: aad).combined!
+    var data = Data("3105PATCH\0".utf8)
+    data.append(try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0))
+    return data
+}
+
+let shareUnlockedV9 = try changedLegacy9Project { $0["isShareLocked"] = false }
+let shareUnlockedDecoded = try PatchPackageCodec.decode(shareUnlockedV9, password: password)
+precondition(!shareUnlockedDecoded.project.isShareLocked)
+precondition(PatchProjectAccessPolicy.canExport(project: shareUnlockedDecoded.project, isAuthorCopy: false))
+
+let shareLockedV9 = try changedLegacy9Project { $0["isShareLocked"] = true }
+let shareLockedDecoded = try PatchPackageCodec.decode(shareLockedV9, password: password)
+precondition(shareLockedDecoded.project.isShareLocked)
+precondition(!PatchProjectAccessPolicy.canExport(project: shareLockedDecoded.project, isAuthorCopy: false))
+precondition(PatchProjectAccessPolicy.canExport(project: shareLockedDecoded.project, isAuthorCopy: true))
+let shareLockedEdited = try PatchPackageCodec.update(
+    shareLockedV9, project: shareLockedDecoded.project, contentKey: legacy9Decoded.contentKey
+)
+let shareLockedEditedDecoded = try PatchPackageCodec.decode(shareLockedEdited, password: password)
+precondition(shareLockedEditedDecoded.project.isShareLocked)
+
+let invalidShareLockedV9 = try changedLegacy9Project { $0["isShareLocked"] = "yes" }
+expectPackageError(.unsupportedFeatures) { _ = try PatchPackageCodec.decode(invalidShareLockedV9, password: password) }
+
+// These are authenticated payloads with unsupported semantics, not corrupt files.
+// They must never fall through PatchProject's default decoding as replacements.
+for operation in ["delete", "move", "unknown"] {
+    let unsupported = try changedLegacy9Project { project in
+        var rules = project["rules"] as! [[String: Any]]
+        rules[0]["operation"] = operation
+        project["rules"] = rules
+    }
+    expectPackageError(.unsupportedFeatures) { _ = try PatchPackageCodec.decode(unsupported, password: password) }
+    expectPackageError(.unsupportedFeatures) {
+        _ = try PatchPackageCodec.update(unsupported, project: legacy9Changed, contentKey: legacy9Decoded.contentKey)
+    }
+}
+for kind in ["appGroup", "systemAppGroup"] {
+    for field in ["rules", "directories"] {
+        let unsupported = try changedLegacy9Project { project in
+            var entries = project[field] as! [[String: Any]]
+            entries[0]["containerKind"] = kind
+            project[field] = entries
+        }
+        expectPackageError(.unsupportedFeatures) {
+            _ = try PatchPackageCodec.decode(unsupported, contentKey: legacy9Decoded.contentKey)
+        }
+    }
+}
+for field in ["appGroupIdentifiers", "systemAppGroupIdentifiers", "settings"] {
+    let unsupported = try changedLegacy9Project { $0[field] = ["unsupported"] }
+    expectPackageError(.unsupportedFeatures) { _ = try PatchPackageCodec.decode(unsupported, password: password) }
+}
+let missingOperation = try changedLegacy9Project { project in
+    var rules = project["rules"] as! [[String: Any]]
+    rules[0].removeValue(forKey: "operation")
+    project["rules"] = rules
+}
+expectPackageError(.unsupportedFeatures) { _ = try PatchPackageCodec.decode(missingOperation, password: password) }
+let unknownField = try changedLegacy9Project { $0["futureAction"] = true }
+expectPackageError(.unsupportedFeatures) { _ = try PatchPackageCodec.decode(unknownField, password: password) }
+
+let invalidDigest = try changedLegacy9Project { project in
+    var rules = project["rules"] as! [[String: Any]]
+    rules[0]["replacementData"] = Data([42])
+    project["rules"] = rules
+}
+expectPackageError(.invalidPasswordOrCorruptedPackage) {
+    _ = try PatchPackageCodec.decode(invalidDigest, contentKey: legacy9Decoded.contentKey)
+}
+let unsafePath = try changedLegacy9Project { project in
+    var rules = project["rules"] as! [[String: Any]]
+    rules[0]["relativePath"] = "../outside.bin"
+    project["rules"] = rules
+}
+expectPackageError(.invalidPasswordOrCorruptedPackage) {
+    _ = try PatchPackageCodec.decode(unsafePath, password: password)
+}
+
+let v9AmbiguousKeyDomain = try mutated(legacy9Data) { $0["keyAADVersion"] = 4 }
+expectFailure("v9 only accepts the verified v9 key domain") {
+    _ = try PatchPackageCodec.inspect(v9AmbiguousKeyDomain)
+}
+let v9WrongHeader = try mutated(legacy9Data, magic: "5013PATCH\0") { _ in }
+expectFailure("v9 must use legacy magic") { _ = try PatchPackageCodec.inspect(v9WrongHeader) }
+let v9Downgraded = try mutated(legacy9Data) { $0["schemaVersion"] = 3 }
+expectFailure("v9 payload schema downgrade") {
+    _ = try PatchPackageCodec.decode(v9Downgraded, contentKey: legacy9Decoded.contentKey)
+}
+let v9Corrupted = try mutated(legacy9Data) { envelope in
+    var data = envelope["encryptedPayload"] as! Data
+    data[data.count - 1] ^= 1
+    envelope["encryptedPayload"] = data
+}
+expectFailure("v9 ciphertext tampering") { _ = try PatchPackageCodec.decode(v9Corrupted, password: password) }
+let unknownVersion = try mutated(legacy9Data) { $0["schemaVersion"] = 10 }
+expectPackageError(.unsupportedVersion) { _ = try PatchPackageCodec.inspect(unknownVersion) }
+let secureAsV9 = try mutated(privateEncoded.data, magic: "3105PATCH\0") { $0["schemaVersion"] = 9 }
+expectFailure("secure payload cannot be relabeled legacy v9") {
+    _ = try PatchPackageCodec.decode(secureAsV9, contentKey: privateEncoded.contentKey)
+}
+print("PASS: independent v9 fixture, password/cached-key decode, edit preservation, unsupported actions and format isolation")

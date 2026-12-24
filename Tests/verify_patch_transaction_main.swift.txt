@@ -1,0 +1,173 @@
+import Foundation
+import Darwin
+
+// Grant handling is device-only; all copy/hash/rollback code is production code.
+enum ContainerStore {
+    static func grantContainerAccess(_ path: String) -> Int64 { -1 }
+}
+enum SandboxAccess {
+    static func release(_ handle: Int64) {}
+}
+enum InjectedFailure: Error { case write }
+func expectFailure(_ label: String, _ operation: () throws -> Void) {
+    do { try operation() } catch { return }
+    fatalError("Expected rejection: \(label)")
+}
+let fm = FileManager.default
+let testRoot = fm.temporaryDirectory.appendingPathComponent("5013-transactions-\(UUID())", isDirectory: true)
+try fm.createDirectory(at: testRoot, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: testRoot) }
+let root = testRoot.appendingPathComponent("container", isDirectory: true)
+let backupRoot = testRoot.appendingPathComponent("backups", isDirectory: true)
+try fm.createDirectory(at: root.appendingPathComponent("Documents"), withIntermediateDirectories: true)
+let bundleID = "com.example.transaction"
+let resolve: (String) throws -> URL = { id in
+    precondition(id == bundleID)
+    return root
+}
+var originals: [String: Data] = [:]
+var rules: [PatchRule] = []
+// Exercise empty files, multi-chunk copies, ordered parallel results and new files.
+for index in 0..<32 {
+    let path = index < 24 ? "Documents/\(index).bin" : "Documents/new/\(index).bin"
+    if index < 24 {
+        let original = Data(repeating: UInt8(index), count: index == 0 ? 0 : index * 16384)
+        originals[path] = original
+        let file = root.appendingPathComponent(path)
+        try original.write(to: file)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+    rules.append(PatchRule(bundleID: bundleID, relativePath: path,
+                           replacementFilename: "\(index).bin",
+                           replacementData: Data(repeating: UInt8(index + 100), count: index * 8192)))
+}
+let project = PatchProject(name: "Transactions", rules: rules)
+func assertOriginals() throws {
+    for rule in rules {
+        let file = root.appendingPathComponent(rule.relativePath)
+        if let original = originals[rule.relativePath] {
+            let data = try Data(contentsOf: file)
+            precondition(data == original, rule.relativePath)
+            let mode = try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as! NSNumber
+            precondition(mode.intValue & 0o777 == 0o600, "Original permissions changed")
+        } else {
+            precondition(!fm.fileExists(atPath: file.path))
+        }
+    }
+}
+func assertPatched() throws {
+    for rule in rules {
+        let data = try Data(contentsOf: root.appendingPathComponent(rule.relativePath))
+        precondition(data == rule.replacementData, rule.relativePath)
+    }
+}
+expectFailure("partial apply") {
+    _ = try PatchTransaction.apply(project: project, backupRoot: backupRoot, containerResolver: resolve,
+                                  beforeWrite: { if $0 == 5 { throw InjectedFailure.write } })
+}
+try assertOriginals()
+precondition(PatchTransaction.latestReceipt(projectID: project.id, backupRoot: backupRoot) == nil)
+precondition(!fm.fileExists(atPath: root.appendingPathComponent("Documents/new").path))
+
+let receipt = try PatchTransaction.apply(project: project, backupRoot: backupRoot, containerResolver: resolve)
+try assertPatched()
+expectFailure("repeated apply") {
+    _ = try PatchTransaction.apply(project: project, backupRoot: backupRoot, containerResolver: resolve)
+}
+expectFailure("partial restore") {
+    try PatchTransaction.restore(receipt: receipt, containerResolver: resolve,
+                                 beforeWrite: { if $0 == 5 { throw InjectedFailure.write } })
+}
+try assertPatched()
+precondition(PatchTransaction.latestReceipt(projectID: project.id, backupRoot: backupRoot) != nil)
+
+// A bad backup must be rejected before any target is changed.
+let transactionDir = receipt.journalURL.deletingLastPathComponent()
+let backup = transactionDir.appendingPathComponent("\(rules[1].id.uuidString).original")
+let savedBackup = try Data(contentsOf: backup)
+try Data("damaged backup".utf8).write(to: backup)
+expectFailure("corrupt backup") {
+    try PatchTransaction.restore(receipt: receipt, containerResolver: resolve)
+}
+try assertPatched()
+try savedBackup.write(to: backup)
+
+// Detect edited and deleted targets from the same snapshots used for recovery.
+// Rejection must happen before any live write, and release its temporary copies.
+let modified = root.appendingPathComponent(rules[2].relativePath)
+let missing = root.appendingPathComponent(rules[3].relativePath)
+let runtimeData = Data("runtime changes".utf8)
+try runtimeData.write(to: modified)
+try fm.removeItem(at: missing)
+let inspection = try PatchTransaction.inspectRestore(receipt: receipt, containerResolver: resolve)
+precondition(inspection.changedTargets == [
+    PatchTargetChange(bundleID: bundleID, relativePath: rules[2].relativePath, kind: .modified),
+    PatchTargetChange(bundleID: bundleID, relativePath: rules[3].relativePath, kind: .missing)
+])
+var attemptedRestoreWrites = 0
+var rejectedPaths: [String] = []
+do {
+    try PatchTransaction.restore(receipt: receipt, containerResolver: resolve,
+                                 beforeWrite: { _ in attemptedRestoreWrites += 1 })
+    fatalError("Expected changed-target rejection")
+} catch PatchPackageError.restoreTargetsChanged(let paths) {
+    rejectedPaths = paths
+}
+precondition(rejectedPaths == inspection.changedTargets.map(\.displayPath))
+precondition(attemptedRestoreWrites == 0)
+let recoveryDirectories = try fm.contentsOfDirectory(atPath: transactionDir.path)
+precondition(!recoveryDirectories.contains { $0.hasPrefix(".recovery-") })
+func assertRuntimeState() throws {
+    for (index, rule) in rules.enumerated() {
+        let file = root.appendingPathComponent(rule.relativePath)
+        if index == 3 {
+            precondition(!fm.fileExists(atPath: file.path), "Deleted file was recreated")
+        } else {
+            let expected = index == 2 ? runtimeData : rule.replacementData
+            let actual = try Data(contentsOf: file)
+            precondition(actual == expected, rule.relativePath)
+        }
+    }
+}
+try assertRuntimeState()
+expectFailure("forced restore rollback") {
+    try PatchTransaction.restore(receipt: receipt, allowChangedTargets: true, containerResolver: resolve,
+                                 beforeWrite: { if $0 == 31 { throw InjectedFailure.write } })
+}
+try assertRuntimeState()
+try PatchTransaction.restore(receipt: receipt, allowChangedTargets: true, containerResolver: resolve)
+try assertOriginals()
+precondition(PatchTransaction.latestReceipt(projectID: project.id, backupRoot: backupRoot) == nil)
+precondition(!fm.fileExists(atPath: root.appendingPathComponent("Documents/new").path))
+// Also exercise the verified writer used by DevicePatchService on hardware.
+let center = BackupCenter(rootURL: testRoot.appendingPathComponent("backup-center"))
+let verifiedReceipt = try PatchTransaction.apply(project: project, backupRoot: backupRoot,
+                                                 containerResolver: resolve, backupCenter: center)
+try assertPatched()
+try PatchTransaction.restore(receipt: verifiedReceipt, containerResolver: resolve)
+try assertOriginals()
+print("PASS: apply/unpatch, partial failures, rollback, changed/missing targets, preflight cleanup, backup corruption and permissions")
+
+// Layered projects retain independent backups. Restoring the newest layer
+// must reveal the preceding patch, then restoring that patch reveals originals.
+let layeredFirst = try PatchTransaction.apply(project: project, backupRoot: backupRoot,
+                                               containerResolver: resolve)
+let layeredRule = PatchRule(bundleID: bundleID, relativePath: rules[1].relativePath,
+                            replacementFilename: "layer.bin",
+                            replacementData: Data("second patch".utf8))
+let layeredProject = PatchProject(name: "Second layer", rules: [layeredRule])
+let layeredSecond = try PatchTransaction.apply(project: layeredProject, backupRoot: backupRoot,
+                                                containerResolver: resolve)
+let layeredTarget = root.appendingPathComponent(layeredRule.relativePath)
+let layeredBytes = try Data(contentsOf: layeredTarget)
+precondition(layeredBytes == layeredRule.replacementData)
+expectFailure("restore older patch while newer layer exists") {
+    try PatchTransaction.restore(receipt: layeredFirst, containerResolver: resolve)
+}
+let retainedBytes = try Data(contentsOf: layeredTarget)
+precondition(retainedBytes == layeredRule.replacementData)
+try PatchTransaction.restore(receipt: layeredSecond, containerResolver: resolve)
+try assertPatched()
+try PatchTransaction.restore(receipt: layeredFirst, containerResolver: resolve)
+try assertOriginals()
+print("PASS: overlapping patch layers restore in reverse order without automatic rollback")

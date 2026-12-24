@@ -1,0 +1,144 @@
+// Appended to the actual logger by run_log_responsiveness_tests.py.
+func check(_ value: @autoclosure () -> Bool, _ message: String) {
+    if !value() { fatalError(message) }
+}
+
+func drainMainQueue() {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+}
+
+let logger = AppLog.shared
+let previousDiagnosticMode = DiagnosticLogging.isEnabled
+DiagnosticLogging.setEnabled(false)
+var publications = 0
+let subscription = logger.$entries.dropFirst().sink { _ in
+    check(Thread.isMainThread, "Log publication must run on main")
+    publications += 1
+}
+
+// Simulate a long scan while the main thread cannot consume updates.
+for index in 0..<50_000 { logger.append("line-\(index)") }
+check(publications == 0, "append must not publish per entry")
+drainMainQueue()
+check(publications == 1, "A burst must produce one UI update")
+check(logger.entries.count == AppLog.maximumEntries, "History must be bounded")
+check(logger.entries.last == "line-49999", "Keep the newest diagnostics")
+check(logger.entries.first == "line-49000", "Evict oldest pending diagnostics")
+
+for index in 0..<2_000 { logger.append("next-\(index)") }
+drainMainQueue()
+check(logger.entries.count == AppLog.maximumEntries, "History must remain bounded across batches")
+check(logger.entries.last == "next-1999", "History must advance after reaching capacity")
+
+logger.append("queued before clear")
+logger.clear()
+drainMainQueue()
+check(logger.entries.isEmpty, "Clear must discard pending entries too")
+logger.append(String(repeating: "x", count: 1_000_000))
+drainMainQueue()
+check(logger.entries[0].utf8.count == AppLog.maximumEntryBytes, "Bound individual message size")
+logger.clear()
+logger.append("x" + String(repeating: "🙂", count: 5_000))
+drainMainQueue()
+check(logger.entries[0].utf8.count <= AppLog.maximumEntryBytes, "Bound multibyte messages too")
+logger.clear()
+
+DispatchQueue.concurrentPerform(iterations: 8) { worker in
+    for index in 0..<5_000 { logger.append("worker-\(worker)-\(index)") }
+}
+logger.append("concurrent burst finished")
+drainMainQueue()
+check(logger.entries.count == AppLog.maximumEntries, "Concurrent writers must stay bounded")
+check(logger.entries.last == "concurrent burst finished", "No lost final append")
+logger.clear()
+
+// Opt-in diagnostics add call sites to existing log calls, without disabling
+// the baseline error log or waiting for the delayed UI flush during export.
+DiagnosticLogging.setEnabled(true)
+log("diagnostic sample", file: "Fixture.swift", line: 42, function: "patch()")
+let diagnostic = logger.snapshot()
+check(diagnostic.count == 1, "Snapshot must include the pending batch")
+check(diagnostic[0].contains("[DEV +") && diagnostic[0].contains("t="), "Include monotonic and wall-clock timing")
+check(diagnostic[0].contains("Fixture.swift:42 patch() | diagnostic sample"), "Include the caller file, line and function")
+DiagnosticLogging.setEnabled(false)
+log("ERROR: baseline remains available")
+check(logger.snapshot().last?.contains("[DEV +") == false, "Disabling diagnostics stops detailed metadata")
+check(logger.entries.last?.contains("ERROR: baseline") == true, "Baseline errors remain available when diagnostics are off")
+logger.clear()
+DiagnosticLogging.setEnabled(true)
+DispatchQueue.concurrentPerform(iterations: 8) { worker in
+    for index in 0..<200 { log("dev worker-\(worker)-\(index)") }
+}
+let concurrentDiagnostics = logger.snapshot()
+check(concurrentDiagnostics.count == AppLog.maximumEntries, "Detailed concurrent logs stay bounded")
+check(concurrentDiagnostics.allSatisfy { $0.contains("[DEV +") }, "Every concurrent diagnostic carries timing")
+DiagnosticLogging.setEnabled(false)
+logger.clear()
+
+let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("5013-export-test-\(UUID().uuidString)")
+try FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+let scanFile = exportRoot.appendingPathComponent("scan.log")
+try Data("stage begin enumerate\n".utf8).write(to: scanFile)
+let unrelated = exportRoot.appendingPathComponent("keep.txt")
+try Data("keep".utf8).write(to: unrelated)
+for index in 0..<12 {
+    let url = try DiagnosticLogExport.write(entries: ["export-\(index)"], header: ["fixture header"], directory: exportRoot, scanURL: scanFile)
+    let text = try String(contentsOf: url, encoding: .utf8)
+    check(text.contains("fixture header") && text.contains("export-\(index)"), "Export contains its header and snapshot")
+    check(text.contains("stage begin enumerate"), "Export includes the scan diagnostic snapshot")
+}
+let exported = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path).filter { $0.hasPrefix("5013-diagnostics-") }
+check(exported.count == DiagnosticLogExport.maximumExports, "Export retention is bounded")
+check(FileManager.default.fileExists(atPath: unrelated.path), "Export cleanup must preserve unrelated files")
+let oversized = try DiagnosticLogExport.write(entries: Array(repeating: "x" + String(repeating: "🙂", count: 2000), count: 1100), header: [], directory: exportRoot)
+let oversizedData = try Data(contentsOf: oversized)
+check(oversizedData.count <= AppLog.maximumEntries * (AppLog.maximumEntryBytes + 1) + 16_384, "Export caps entry count plus a bounded diagnostic block")
+let privateTarget = "/private/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-123456789ABC/com.example.private"
+SandboxDiagnostics.record(code: -8, path: privateTarget, backend: "worse_query")
+let redactedURL = try DiagnosticLogExport.write(entries: [], header: [], directory: exportRoot)
+let redactedText = try String(contentsOf: redactedURL, encoding: .utf8)
+check(redactedText.contains("sandbox grant diagnostics") && redactedText.contains("code=-8"), "Export includes grant failure attribution")
+check(!redactedText.contains(privateTarget) && !redactedText.contains("com.example.private"), "Grant export does not disclose private targets")
+SandboxDiagnostics.reset()
+try FileManager.default.removeItem(at: exportRoot)
+
+// Give setup a real pipe as its original console. No consumer drains it.
+let originalStdout = dup(STDOUT_FILENO)
+let originalStderr = dup(STDERR_FILENO)
+let console = Pipe()
+check(dup2(console.fileHandleForWriting.fileDescriptor, STDERR_FILENO) >= 0, "Set console fixture")
+setupLogCapture()
+check(logCapturePipe != nil, "Capture must install successfully")
+check((fcntl(STDOUT_FILENO, F_GETFL) & O_NONBLOCK) != 0, "stdout must not block")
+check((fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) != 0, "stderr must not block")
+let installedPipe = logCapturePipe
+setupLogCapture()
+check(logCapturePipe === installedPipe, "Setup must be idempotent")
+
+func fillPipe(_ fd: Int32) {
+    let bytes = [UInt8](repeating: 65, count: 4096)
+    for _ in 0..<16_384 {
+        let result = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        if result < 0 {
+            check(errno == EAGAIN || errno == EWOULDBLOCK, "Full pipe should return EAGAIN")
+            return
+        }
+    }
+    fatalError("Pipe never reached its capacity")
+}
+
+// Suspend the capture consumer and fill both destinations. Blocking writers
+// hang here and are killed by the runner's subprocess timeout.
+logCapturePipe?.fileHandleForReading.readabilityHandler = nil
+fillPipe(STDOUT_FILENO)
+fillPipe(console.fileHandleForWriting.fileDescriptor)
+log("UI must remain responsive with a full console")
+_ = dup2(originalStdout, STDOUT_FILENO)
+_ = dup2(originalStderr, STDERR_FILENO)
+close(originalStdout)
+close(originalStderr)
+close(consoleStderrFD)
+consoleStderrFD = -1
+subscription.cancel()
+DiagnosticLogging.setEnabled(previousDiagnosticMode)
+print("PASS: bounded history, concurrent diagnostics, call sites, opt-in mode, bounded exports, full capture and console pipes")

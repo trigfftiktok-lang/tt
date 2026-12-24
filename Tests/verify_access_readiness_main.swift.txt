@@ -1,0 +1,179 @@
+import Foundation
+import Combine
+
+enum SandboxBackend: String {
+    case legacyContainer, kernel, badQuery, worseQuery, airLift, unsupported
+    var displayName: String { rawValue }
+}
+enum ExploitStatus: Equatable {
+    case notStarted, success(method: String), failed(method: String, code: Int64), unsupported(String)
+    var isSuccess: Bool { if case .success = self { return true }; return false }
+    var isFailed: Bool { if case .failed = self { return true }; return false }
+}
+enum AppInfo {
+    static let versionTuple = (major: 26, minor: 7, patch: 0)
+    static let osBuild = "fixture"
+    static let osVersion = "fixture"
+}
+enum ExploitSupportPolicy {
+    static var supported = true
+    static func isSupported(major: Int, minor: Int, patch: Int, build: String) -> Bool { supported }
+}
+func log(_ message: String) {}
+
+enum SandboxAccess {
+    static var backend: SandboxBackend = .worseQuery
+    static var hasAppGroup = true
+    static var needsAirLift: Bool { backend == .airLift }
+    static let lock = NSLock()
+    private static var last: Bool?
+    private static var actualRuns = 0
+    private static var freshRuns = 0
+    private static var mainThreadRuns = 0
+    static var outcome = false
+    static var publishesOutcome = true
+    static var gate: DispatchSemaphore?
+
+    static var lastProbeResult: Bool? {
+        lock.lock(); defer { lock.unlock() }; return last
+    }
+    static var runCount: Int { lock.lock(); defer { lock.unlock() }; return actualRuns }
+    static var freshCount: Int { lock.lock(); defer { lock.unlock() }; return freshRuns }
+    static var UIProbeCount: Int { lock.lock(); defer { lock.unlock() }; return mainThreadRuns }
+    static func reset(backend value: SandboxBackend, outcome result: Bool, publish: Bool = true, gate wait: DispatchSemaphore? = nil) {
+        backend = value; hasAppGroup = true
+        lock.lock()
+        last = nil; actualRuns = 0; freshRuns = 0; mainThreadRuns = 0
+        outcome = result; publishesOutcome = publish; gate = wait
+        lock.unlock()
+        ExploitSupportPolicy.supported = true
+    }
+    static func configure(outcome value: Bool, publish: Bool = true) {
+        lock.lock(); outcome = value; publishesOutcome = publish; lock.unlock()
+    }
+    static func probeCached() -> Bool {
+        if let cached = lastProbeResult { return cached }
+        return actualProbe(fresh: false)
+    }
+    static func actualProbe(fresh: Bool) -> Bool {
+        lock.lock()
+        actualRuns += 1
+        if fresh { freshRuns += 1 }
+        if Thread.isMainThread { mainThreadRuns += 1 }
+        let result = outcome, publish = publishesOutcome, wait = gate
+        lock.unlock()
+        if let wait { _ = wait.wait(timeout: .now() + 3) }
+        lock.lock()
+        if publish { last = result }
+        lock.unlock()
+        return result
+    }
+}
+enum KernelExploit {
+    static var isLegacyContainerMode: Bool { SandboxAccess.backend == .legacyContainer }
+    static var requiresSandboxEscape: Bool { SandboxAccess.backend != .kernel && !isLegacyContainerMode }
+    static func isApplicable(major: Int, minor: Int, patch: Int, build: String) -> Bool {
+        ExploitSupportPolicy.supported && !isLegacyContainerMode && !SandboxAccess.needsAirLift
+    }
+    static func hasKernelSandboxAccess() -> Bool { false }
+    static func run() -> Bool { SandboxAccess.actualProbe(fresh: true) }
+    // INSERT_PRODUCTION_KERNEL_ACCESS_CHECK
+}
+
+// INSERT_PRODUCTION_APP_STATE
+
+var checks = 0
+func expect(_ value: @autoclosure () -> Bool, _ message: String) {
+    checks += 1
+    if !value() { fatalError(message) }
+}
+func waitFor(_ condition: () -> Bool, _ message: String) {
+    let deadline = Date().addingTimeInterval(4)
+    while !condition(), Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    expect(condition(), message)
+}
+
+SandboxAccess.reset(backend: .worseQuery, outcome: false)
+expect(!KernelExploit.hasSandboxAccess(), "An entitlement without a real probe must not establish readiness")
+let denied = AppState()
+denied.detectSupport()
+expect(denied.kernelExploitRunning, "Cold query setup must schedule a worker")
+expect(!denied.exploitStatus.isSuccess, "Cold startup must not publish optimistic success")
+waitFor({ !denied.kernelExploitRunning }, "Denied query setup must finish")
+expect(denied.exploitStatus.isFailed && !KernelExploit.hasSandboxAccess(), "A failed real grant must stay failed even with an App Group")
+expect(SandboxAccess.UIProbeCount == 0, "Cold probing must never run on main")
+
+// A manual retry must ignore the still-cached false result.
+SandboxAccess.configure(outcome: true)
+denied.runKernelExploitIfNeeded()
+waitFor({ !denied.kernelExploitRunning }, "Manual query retry must finish")
+expect(SandboxAccess.freshCount == 1 && SandboxAccess.runCount == 2, "Retry after failed query must run a fresh actual probe")
+expect(denied.exploitStatus.isSuccess && KernelExploit.hasSandboxAccess(), "A verified renewed grant establishes readiness")
+expect(SandboxAccess.UIProbeCount == 0, "Manual probing must stay off main")
+
+let duplicateGate = DispatchSemaphore(value: 0)
+SandboxAccess.reset(backend: .badQuery, outcome: true, gate: duplicateGate)
+expect(!KernelExploit.hasSandboxAccess(), "bad_query must also require an actual probe")
+let duplicate = AppState()
+duplicate.detectSupport()
+duplicate.detectSupport()
+duplicate.runKernelExploitIfNeeded()
+waitFor({ SandboxAccess.runCount == 1 }, "The first query worker must start")
+expect(SandboxAccess.runCount == 1, "Repeated startup/manual requests must not launch duplicate workers")
+duplicateGate.signal()
+waitFor({ !duplicate.kernelExploitRunning }, "The guarded query worker must finish")
+expect(duplicate.exploitStatus.isSuccess, "bad_query publishes the actual successful result")
+
+// Model invalidation after the worker acquired access but before publication.
+SandboxAccess.reset(backend: .worseQuery, outcome: true, publish: false)
+let invalidated = AppState()
+invalidated.detectSupport()
+waitFor({ !invalidated.kernelExploitRunning }, "Invalidated startup must finish")
+expect(invalidated.exploitStatus == .notStarted && !KernelExploit.hasSandboxAccess(), "An invalidated result must not resurrect success")
+SandboxAccess.configure(outcome: true)
+invalidated.detectSupport()
+waitFor({ !invalidated.kernelExploitRunning }, "Nil readiness must schedule another actual worker")
+expect(invalidated.exploitStatus.isSuccess && SandboxAccess.runCount == 2, "Startup retries when no valid actual result remains")
+
+let supportGate = DispatchSemaphore(value: 0)
+SandboxAccess.reset(backend: .worseQuery, outcome: true, gate: supportGate)
+let unsupported = AppState()
+unsupported.detectSupport()
+waitFor({ SandboxAccess.runCount == 1 }, "Support-race worker must start")
+ExploitSupportPolicy.supported = false
+unsupported.detectSupport()
+supportGate.signal()
+waitFor({ !unsupported.kernelExploitRunning }, "Support-race worker must finish")
+if case .unsupported = unsupported.exploitStatus {} else { fatalError("A stale worker must not overwrite unsupported state") }
+expect(!unsupported.isSupported, "Support consistency must survive stale completion")
+
+let backendGate = DispatchSemaphore(value: 0)
+SandboxAccess.reset(backend: .worseQuery, outcome: true, gate: backendGate)
+let switched = AppState()
+switched.detectSupport()
+waitFor({ SandboxAccess.runCount == 1 }, "Backend-race worker must start")
+SandboxAccess.backend = .airLift
+switched.detectSupport()
+backendGate.signal()
+waitFor({ !switched.kernelExploitRunning }, "Backend-race worker must finish")
+expect(switched.exploitStatus == .notStarted, "A query worker must not claim AirLift readiness")
+
+SandboxAccess.reset(backend: .legacyContainer, outcome: false)
+let legacy = AppState()
+legacy.detectSupport()
+expect(legacy.exploitStatus.isSuccess && SandboxAccess.runCount == 0, "Keep the existing iOS15 legacy path")
+SandboxAccess.reset(backend: .airLift, outcome: true)
+let airLift = AppState()
+airLift.detectSupport(); airLift.runKernelExploitIfNeeded()
+expect(airLift.exploitStatus == .notStarted && SandboxAccess.runCount == 0, "Keep AirLift explicit-service readiness separate")
+
+SandboxAccess.reset(backend: .kernel, outcome: false)
+let kernel = AppState()
+kernel.detectSupport()
+waitFor({ !kernel.kernelExploitRunning }, "Existing kernel auto-run must finish")
+expect(kernel.exploitStatus.isFailed && SandboxAccess.freshCount == 1, "Preserve kernel automatic setup behavior")
+kernel.detectSupport(); kernel.runKernelExploitIfNeeded()
+expect(SandboxAccess.freshCount == 1, "Do not relax the existing failed-kernel retry guard")
+print("PASS: actual AppState background readiness transitions (\(checks) checks)")

@@ -1,0 +1,294 @@
+import Foundation
+import Darwin
+
+// Platform services below expose only daemon mappings and grant side effects.
+// The resolver, POSIX directory checks, and ContainerPathCache are production.
+enum TestRuntime {
+    static let bundleID = "com.example.reinstalled"
+    static var launchServicesPath: String?
+    static var mcmPath: String?
+    static var catalogPath: String?
+    static var rootPath = ""
+    static var grants: [String] = []
+    static var grantHandles: [Int64] = []
+    static var released: [Int64] = []
+    static var activations = 0
+    static var mcmLookups = 0
+    static var fallbackLookups = 0
+    static var grantFailure: Int64?
+    static var onGrant: ((String) -> Void)?
+    static var nextHandle: Int64 = 40
+
+    static func reset() {
+        launchServicesPath = nil
+        mcmPath = nil
+        catalogPath = nil
+        grants = []
+        grantHandles = []
+        released = []
+        activations = 0
+        mcmLookups = 0
+        fallbackLookups = 0
+        grantFailure = nil
+        onGrant = nil
+        ContainerStore.resolvedPathCache = ContainerPathCache()
+    }
+}
+
+func appDataContainerPathForBundleID(_ bundleID: String) -> String? {
+    precondition(bundleID == TestRuntime.bundleID)
+    return TestRuntime.launchServicesPath
+}
+func MCMContainerPathForIdentifier(_ kind: Int, _ bundleID: String, _ create: Bool,
+                                   _ error: inout NSString?) -> String? {
+    precondition(kind == 2 && !create && bundleID == TestRuntime.bundleID)
+    TestRuntime.mcmLookups += 1
+    return TestRuntime.mcmPath
+}
+func MCMActivateContainerPath(_ kind: Int, _ bundleID: String, _ create: Bool,
+                              _ error: inout NSString?) -> String? {
+    precondition(kind == 2 && !create && bundleID == TestRuntime.bundleID)
+    TestRuntime.activations += 1
+    return TestRuntime.mcmPath
+}
+func worse_query_identifier_paths() -> [String: String] {
+    TestRuntime.fallbackLookups += 1
+    return [:]
+}
+func log(_ message: String) {}
+enum SandboxAccess {
+    static func release(_ handle: Int64) { TestRuntime.released.append(handle) }
+}
+enum PatchPathValidator {
+    enum InvalidIdentifier: Error { case invalid }
+    static func canonicalBundleIdentifier(_ bundleID: String) throws -> String {
+        guard !bundleID.isEmpty,
+              bundleID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw InvalidIdentifier.invalid
+        }
+        return bundleID
+    }
+}
+struct TestCatalog {
+    enum Kind { case application }
+    struct Entry {
+        let kind: Kind = .application
+        let bundleID: String
+        let containerPath: String
+    }
+    let entries: [Entry]
+}
+struct TestSnapshot {
+    func containerPath(forBundleID bundleID: String) -> String? { nil }
+}
+// INSERT_PRODUCTION_LOOKUP
+enum ContainerDiscoveryMerger {
+    // INSERT_PRODUCTION_CANONICAL_PATH
+}
+enum ContainerStore {
+    static var resolvedPathCache = ContainerPathCache()
+    static var appDataRoot: String { TestRuntime.rootPath }
+    // INSERT_PRODUCTION_IDENTITY
+    // INSERT_PRODUCTION_PATH_VALIDATOR
+    // INSERT_PRODUCTION_MISSING_CHECK
+    // INSERT_PRODUCTION_CURRENT_PATH
+    // INSERT_PRODUCTION_RESOLVER
+
+    static func seed(path: String) {
+        guard let identity = containerPathIdentity(path) else {
+            fatalError("Cannot seed a real directory identity")
+        }
+        resolvedPathCache.store(bundleID: TestRuntime.bundleID, path: path, identity: identity)
+    }
+    static func grantContainerAccess(_ path: String) -> Int64 {
+        TestRuntime.grants.append(path)
+        TestRuntime.onGrant?(path)
+        let handle = TestRuntime.grantFailure ?? TestRuntime.nextHandle
+        TestRuntime.nextHandle += 1
+        if handle >= 0 { TestRuntime.grantHandles.append(handle) }
+        return handle
+    }
+    static func cachedLaunchServicesCatalog() -> TestCatalog? {
+        TestRuntime.fallbackLookups += 1
+        return TestRuntime.catalogPath.map {
+            TestCatalog(entries: [.init(bundleID: TestRuntime.bundleID, containerPath: $0)])
+        }
+    }
+    static func launchServicesSnapshot() -> TestSnapshot? {
+        TestRuntime.fallbackLookups += 1
+        return nil
+    }
+    static func resolveAppContainerPathByMetadataScan(bundleID: String) -> String? {
+        TestRuntime.fallbackLookups += 1
+        return nil
+    }
+}
+
+@main enum ContainerResolutionTests {
+    static func main() throws {
+        precondition(geteuid() != 0, "Run as a normal user so chmod denial exercises real open() failures")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("5013-resolver-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        // The production resolver returns canonical paths. Foundation's URL
+        // and temporary-directory APIs can expose /var instead of /private/var
+        // on macOS, even after resolving symlinks. Keep fixture expectations
+        // in the same spelling without replacing the production normalizer.
+        TestRuntime.rootPath = ContainerDiscoveryMerger.canonicalPath(root.path)
+        func containerPath() -> String {
+            ContainerDiscoveryMerger.canonicalPath(
+                root.appendingPathComponent(UUID().uuidString, isDirectory: true).path
+            )
+        }
+        let old = containerPath()
+        let current = containerPath()
+        let missing = containerPath()
+        try fm.createDirectory(atPath: old, withIntermediateDirectories: false)
+        try fm.createDirectory(atPath: current, withIntermediateDirectories: false)
+        defer { chmod(current, 0o700) }
+        let bundleID = TestRuntime.bundleID
+        var checks = 0
+        func expect(_ condition: Bool, _ message: String) {
+            precondition(condition, message)
+            checks += 1
+        }
+        func denyCurrent() {
+            precondition(chmod(current, 0) == 0)
+            var metadata = stat()
+            expect(lstat(current, &metadata) == 0, "Denied directory still exposes stat metadata")
+            expect(!ContainerStore.isMissingContainer(at: current),
+                   "A denied container is an access problem, not missing data")
+            let descriptor = open(current, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            if descriptor >= 0 { close(descriptor) }
+            expect(descriptor < 0, "Directory open must actually fail before the grant")
+        }
+        func balancedGrants() {
+            expect(TestRuntime.released == TestRuntime.grantHandles,
+                   "Every acquired token is released once, including failed readback")
+        }
+
+        expect(ContainerStore.isApplicationContainerPath(current),
+               "A direct UUID child is an application container")
+        expect(ContainerStore.isApplicationContainerPath(current + "/"),
+               "A trailing slash preserves a direct container path")
+        expect(!ContainerStore.isApplicationContainerPath(TestRuntime.rootPath),
+               "The application root itself is not a container")
+        let nested = (old as NSString).appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(atPath: nested, withIntermediateDirectories: false)
+        expect(!ContainerStore.isApplicationContainerPath(nested),
+               "A UUID-named directory inside app data is not a container root")
+        let outside = TestRuntime.rootPath + "-other/" + UUID().uuidString
+        expect(!ContainerStore.isApplicationContainerPath(outside),
+               "A similarly prefixed sibling root is not an application container")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = nested
+        TestRuntime.mcmPath = current
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == current,
+               "A malformed nested service hint cannot replace a real container")
+        expect(TestRuntime.grants.isEmpty,
+               "A malformed nested hint never acquires a container grant")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = nested
+        TestRuntime.catalogPath = current
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == old,
+               "An invalid live hint does not invalidate a valid readable cache")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = current
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == current,
+               "Live new mapping wins even while the old cached directory still exists")
+        expect(TestRuntime.grants.isEmpty && TestRuntime.activations == 0,
+               "Mismatched old cache is discarded before requesting any old grant")
+        expect(TestRuntime.fallbackLookups == 0, "A live mapping avoids stale catalog fallbacks")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.mcmPath = current
+        expect(ContainerStore.currentAppContainerPath(bundleID: bundleID) == current,
+               "Raw MCM supplies the current path when LaunchServices is unavailable")
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == current,
+               "Raw MCM mapping supersedes an old cache without activating the old container")
+        expect(TestRuntime.mcmLookups == 2 && TestRuntime.activations == 0 && TestRuntime.grants.isEmpty,
+               "Live MCM lookup needs neither activation nor grants for readable new data")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = missing
+        TestRuntime.mcmPath = current
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == current,
+               "Fresh daemon mapping wins over a stale LaunchServices URL")
+        expect(!ContainerStore.isMissingContainer(at: old),
+               "Real leftover data is not deleted or hidden as missing")
+        expect(ContainerStore.isMissingContainer(at: missing),
+               "A removed container hint is positively identified as missing")
+        expect(!ContainerStore.isMissingContainer(at: ""),
+               "Pathless installed metadata is not a missing directory")
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = missing
+        TestRuntime.catalogPath = old
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == nil,
+               "A missing live container cannot fall back to an old readable directory")
+        expect(TestRuntime.grants == [missing] && TestRuntime.fallbackLookups == 0,
+               "Only the live missing path may be probed for access")
+        balancedGrants()
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = current
+        TestRuntime.catalogPath = old
+        TestRuntime.grantFailure = -9
+        denyCurrent()
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == nil,
+               "A denied live container cannot fall back to the old cached app data")
+        expect(TestRuntime.grants == [current] && TestRuntime.released.isEmpty,
+               "Failed token handles are never released or applied to the old container")
+        expect(TestRuntime.fallbackLookups == 0, "A denied live mapping never tries stale lookup sources")
+        precondition(chmod(current, 0o700) == 0)
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: current)
+        TestRuntime.launchServicesPath = current
+        denyCurrent()
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == nil,
+               "A matching cached stat identity alone is not proof the directory opens")
+        expect(!TestRuntime.grants.isEmpty && Set(TestRuntime.grants) == [current],
+               "Cached permissions are retried only against the current directory")
+        balancedGrants()
+        precondition(chmod(current, 0o700) == 0)
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = current
+        denyCurrent()
+        TestRuntime.onGrant = { path in precondition(chmod(path, 0o700) == 0) }
+        expect(ContainerStore.resolveAppContainerPath(bundleID: bundleID) == current,
+               "A renewed grant makes the real directory open successfully")
+        expect(TestRuntime.grants == [current] && TestRuntime.activations == 1,
+               "Permission recovery activates then grants the current path once")
+        balancedGrants()
+
+        TestRuntime.reset()
+        ContainerStore.seed(path: old)
+        TestRuntime.launchServicesPath = current
+        denyCurrent()
+        var retainedPaths: [String] = []
+        let retainedResult = ContainerStore.resolveAppContainerPath(bundleID: bundleID, prepareAccess: { path in
+            retainedPaths.append(path)
+            precondition(chmod(path, 0o700) == 0)
+        })
+        expect(retainedResult == current && retainedPaths == [current],
+               "Transaction-owned access targets only the live container")
+        expect(TestRuntime.grants.isEmpty && TestRuntime.released.isEmpty,
+               "Resolver does not release a transaction-owned grant")
+        print("PASS: \(checks) production resolver checks (live mapping, stale cache, denied data, grant lifetime)")
+    }
+}

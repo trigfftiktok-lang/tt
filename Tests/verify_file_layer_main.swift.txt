@@ -1,0 +1,238 @@
+import Foundation
+import Darwin
+import SQLite3
+
+// Only device grants and UI feedback are replaced. All IO, restore, plist
+// precision and hash verification below execute the production source files.
+enum ContainerStore {
+    static func grantContainerAccess(_ path: String) -> Int64 { -1 }
+}
+enum SandboxAccess { static func release(_ handle: Int64) {} }
+enum ActivityHistory {
+    enum Kind { case write }
+    static func log(_ kind: Kind, feature: String, _ message: String) {}
+}
+enum SoundEffects {
+    enum Kind { case success, warning }
+    static func play(_ kind: Kind) {}
+}
+enum InjectedFileLayerFailure: Error { case write }
+
+private func check(_ value: Bool, _ message: String) {
+    precondition(value, message)
+}
+private func reject(_ message: String, _ operation: () throws -> Void) {
+    do { try operation() } catch { return }
+    fatalError("Expected rejection: \(message)")
+}
+private func bytes(_ url: URL) throws -> Data { try Data(contentsOf: url) }
+private func mode(_ url: URL) throws -> Int {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    return (attributes[.posixPermissions] as! NSNumber).intValue & 0o777
+}
+private func openDatabase(_ url: URL) throws -> OpaquePointer {
+    var database: OpaquePointer?
+    let result = sqlite3_open(url.path, &database)
+    guard result == SQLITE_OK, let database else {
+        if let database { sqlite3_close(database) }
+        throw NSError(domain: "SQLiteFixture", code: Int(result))
+    }
+    return database
+}
+private func execute(_ sql: String, in database: OpaquePointer) throws {
+    var error: UnsafeMutablePointer<CChar>?
+    let result = sqlite3_exec(database, sql, nil, nil, &error)
+    let message = error.map { String(cString: $0) } ?? "sqlite3_exec"
+    if let error { sqlite3_free(error) }
+    guard result == SQLITE_OK else {
+        throw NSError(domain: "SQLiteFixture", code: Int(result), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+private func value(in url: URL) throws -> String {
+    let database = try openDatabase(url)
+    defer { sqlite3_close(database) }
+    var statement: OpaquePointer?
+    guard sqlite3_prepare_v2(database, "SELECT value FROM sample", -1, &statement, nil) == SQLITE_OK,
+          let statement else { throw NSError(domain: "SQLiteFixture", code: 1) }
+    defer { sqlite3_finalize(statement) }
+    guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else {
+        throw NSError(domain: "SQLiteFixture", code: 2)
+    }
+    return String(cString: text)
+}
+
+private struct WALFixture {
+    let directory: URL
+    let target: URL
+    let replacement: URL
+    let oldMain: Data
+    let newMain: Data
+    let wal: Data
+    let shm: Data
+
+    func installCurrentState() throws {
+        try newMain.write(to: target)
+        try wal.write(to: URL(fileURLWithPath: target.path + "-wal"))
+        try shm.write(to: URL(fileURLWithPath: target.path + "-shm"))
+    }
+}
+private func makeWALFixture(at directory: URL) throws -> WALFixture {
+    let manager = FileManager.default
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    let target = directory.appendingPathComponent("live.sqlite")
+    let replacement = directory.appendingPathComponent("original.sqlite")
+    let database = try openDatabase(target)
+    var isOpen = true
+    defer { if isOpen { sqlite3_close(database) } }
+    try execute("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES('original'); PRAGMA wal_checkpoint(TRUNCATE);", in: database)
+    let oldMain = try bytes(target)
+    try oldMain.write(to: replacement)
+    try execute("UPDATE sample SET value='newer';", in: database)
+    let wal = try bytes(URL(fileURLWithPath: target.path + "-wal"))
+    let shm = try bytes(URL(fileURLWithPath: target.path + "-shm"))
+    check(!wal.isEmpty && !shm.isEmpty, "SQLite fixture must contain active WAL and SHM bytes")
+    check(sqlite3_close(database) == SQLITE_OK, "Close SQLite fixture")
+    isOpen = false
+    let newMain = try bytes(target)
+    return WALFixture(directory: directory, target: target, replacement: replacement,
+                      oldMain: oldMain, newMain: newMain, wal: wal, shm: shm)
+}
+
+@main
+enum FileLayerTests {
+    static func main() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("5013-file-layer-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+
+        // Actual bounded IO includes a sparse file at the configured 64 MiB
+        // boundary. A larger file must fail before any partial data is returned.
+        let large = root.appendingPathComponent("large.plist")
+        check(manager.createFile(atPath: large.path, contents: nil), "Create bounded-read fixture")
+        let handle = try FileHandle(forWritingTo: large)
+        try handle.truncate(atOffset: UInt64(PlistDatePolicy.maximumBytes))
+        let wholeFile = try PlistDatePolicy.readData(at: large)
+        check(wholeFile.count == PlistDatePolicy.maximumBytes, "Exactly 64 MiB is read in full")
+        try handle.truncate(atOffset: UInt64(PlistDatePolicy.maximumBytes + 1))
+        reject("64 MiB plus one byte") { _ = try PlistDatePolicy.readData(at: large) }
+        try handle.close()
+        let small = root.appendingPathComponent("small.plist")
+        try Data([1, 2, 3, 4]).write(to: small)
+        check(try PlistDatePolicy.readData(at: small, maximumBytes: 4) == Data([1, 2, 3, 4]),
+              "Exact custom size boundary returns complete data")
+        reject("custom read limit") { _ = try PlistDatePolicy.readData(at: small, maximumBytes: 3) }
+        let link = root.appendingPathComponent("plist-link")
+        try manager.createSymbolicLink(at: link, withDestinationURL: small)
+        reject("symlink read") { _ = try PlistDatePolicy.readData(at: link) }
+
+        let date = Date(timeIntervalSince1970: 1_763_546_400.123456)
+        let binary = try PropertyListSerialization.data(fromPropertyList: ["date": date], format: .binary, options: 0)
+        let decoded = try PropertyListSerialization.propertyList(from: binary, format: nil) as! [String: Any]
+        let originalDate = decoded["date"] as! Date
+        let unchanged = try PlistDatePolicy.date(from: PlistDatePolicy.displayText(for: originalDate), format: .binary, original: originalDate)
+        check(unchanged.timeIntervalSinceReferenceDate.bitPattern == originalDate.timeIntervalSinceReferenceDate.bitPattern,
+              "An untouched binary date keeps exact submillisecond bits")
+        reject("XML fractional edit") { _ = try PlistDatePolicy.date(from: "2026-11-19T10:20:30.123Z", format: .xml) }
+        reject("date trailing junk") { _ = try PlistDatePolicy.date(from: "2026-11-19T10:20:30Zjunk", format: .binary) }
+        reject("unrepresentable typed submillisecond date") {
+            _ = try PlistDatePolicy.date(from: "2026-11-19T10:20:30.123456Z", format: .binary)
+        }
+        _ = try PlistDatePolicy.date(from: "2026-11-19T10:20:30Z", format: .xml)
+        reject("fractional date nested in XML root") {
+            try PlistDatePolicy.validateDates(in: ["nested": ["date": date]], format: .xml)
+        }
+        try PlistDatePolicy.validateDates(in: ["date": date], format: .binary)
+
+        let fixture = try makeWALFixture(at: root.appendingPathComponent("database"))
+        // Prove that this is a real reproduction, not merely a magic-header test:
+        // copying the original main file alone replays the stale WAL as 'newer'.
+        let baseline = root.appendingPathComponent("baseline.sqlite")
+        try fixture.oldMain.write(to: baseline)
+        try fixture.wal.write(to: URL(fileURLWithPath: baseline.path + "-wal"))
+        try fixture.shm.write(to: URL(fileURLWithPath: baseline.path + "-shm"))
+        check(try value(in: baseline) == "newer", "Fixture reproduces stale WAL replay after a main-file-only restore")
+
+        let center = BackupCenter(rootURL: root.appendingPathComponent("backups"))
+        try fixture.oldMain.write(to: fixture.target)
+        let record = try center.createVersionSnapshot(target: fixture.target, feature: .file, reason: "original SQLite")
+        try fixture.installCurrentState()
+        let walURL = URL(fileURLWithPath: fixture.target.path + "-wal")
+        let shmURL = URL(fileURLWithPath: fixture.target.path + "-shm")
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: walURL.path)
+        try manager.setAttributes([.posixPermissions: 0o640], ofItemAtPath: shmURL.path)
+        try manager.setAttributes([.posixPermissions: 0o640], ofItemAtPath: fixture.target.path)
+        try center.restore(record)
+        check(try bytes(walURL).isEmpty && bytes(shmURL).isEmpty, "Backup restore empties both stale SQLite sidecars")
+        check(try mode(walURL) == 0o600 && mode(shmURL) == 0o640 && mode(fixture.target) == 0o640,
+              "Restore preserves main and sidecar permissions")
+        let retained = center.records().filter { $0.targetPath == walURL.path || $0.targetPath == shmURL.path }
+        check(retained.contains { $0.byteCount > 0 && $0.targetPath == walURL.path } &&
+              retained.contains { $0.byteCount > 0 && $0.targetPath == shmURL.path }, "Both nonempty sidecars have retained recovery snapshots")
+        check(try value(in: fixture.target) == "original", "Real SQLite query sees the restored original state")
+
+        try fixture.installCurrentState()
+        let legacyRecord = FileReplaceService.ReplaceRecord(
+            id: UUID(), date: Date(), bundleID: "com.example.database", appName: "Database",
+            targetPath: fixture.target.path, operation: .replace,
+            backupPath: fixture.replacement.path, replacementSizeBytes: Int64(fixture.newMain.count)
+        )
+        try FileReplaceService.restore(record: legacyRecord, backupRoot: root.appendingPathComponent("legacy-backups"))
+        check(try bytes(walURL).isEmpty && bytes(shmURL).isEmpty, "Legacy restore empties stale WAL and SHM")
+        check(try value(in: fixture.target) == "original", "Legacy restore also survives a real SQLite reopen")
+
+        // A malformed second sidecar must be rejected before the main file or
+        // even the first valid WAL is modified, in both production restore paths.
+        for legacy in [false, true] {
+            for symbolic in [false, true] {
+                try fixture.installCurrentState()
+                try manager.removeItem(at: shmURL)
+                let victim = root.appendingPathComponent("victim-\(UUID())")
+                try Data("unrelated".utf8).write(to: victim)
+                if symbolic { try manager.createSymbolicLink(at: shmURL, withDestinationURL: victim) }
+                else { try manager.createDirectory(at: shmURL, withIntermediateDirectories: false) }
+                reject("nonregular SHM preflight") {
+                    if legacy { try FileReplaceService.restore(record: legacyRecord, backupRoot: root.appendingPathComponent("legacy-backups")) }
+                    else { try center.restore(record) }
+                }
+                check(try bytes(fixture.target) == fixture.newMain && bytes(walURL) == fixture.wal,
+                      "Rejected sidecar leaves main file and first WAL untouched")
+                check(try bytes(victim) == Data("unrelated".utf8), "Symlink target is never changed")
+                try manager.removeItem(at: shmURL)
+            }
+        }
+
+        // Inject failure after WAL truncation but before SHM truncation. Recovery
+        // must put the original main and WAL bytes back rather than report a
+        // failed restore with a partially changed database still on disk.
+        try fixture.installCurrentState()
+        reject("partial sidecar write") {
+            try SQLiteSidecarPolicy.performRestore(
+                target: fixture.target, replacement: fixture.replacement,
+                snapshot: { source in
+                    let destination = root.appendingPathComponent("recovery-\(UUID())")
+                    try manager.copyItem(at: source, to: destination)
+                    return destination
+                },
+                writeMain: { try fixture.oldMain.write(to: fixture.target) },
+                rollbackMain: { try fixture.newMain.write(to: fixture.target) },
+                beforeSidecarWrite: { if $0 == 1 { throw InjectedFileLayerFailure.write } }
+            )
+        }
+        check(try bytes(fixture.target) == fixture.newMain && bytes(walURL) == fixture.wal && bytes(shmURL) == fixture.shm,
+              "A partial SQLite restore rolls back the main file and sidecar bytes")
+
+        let plain = root.appendingPathComponent("looks-like.sqlite")
+        try Data("original plain bytes".utf8).write(to: plain)
+        let plainRecord = try center.createVersionSnapshot(target: plain, feature: .file, reason: "plain file")
+        try Data("current plain bytes".utf8).write(to: plain)
+        let plainWAL = URL(fileURLWithPath: plain.path + "-wal")
+        let plainSHM = URL(fileURLWithPath: plain.path + "-shm")
+        try Data("not a SQLite WAL".utf8).write(to: plainWAL)
+        try manager.createDirectory(at: plainSHM, withIntermediateDirectories: false)
+        try center.restore(plainRecord)
+        check(try bytes(plainWAL) == Data("not a SQLite WAL".utf8), "Non-SQLite lookalike sidecars are preserved")
+        check(try bytes(plain) == Data("original plain bytes".utf8), "Plain file restore is unchanged")
+        print("File-layer runtime checks passed (bounded plist IO, date precision, actual WAL replay, preflight and rollback).")
+    }
+}

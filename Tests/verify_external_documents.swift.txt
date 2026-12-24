@@ -1,0 +1,201 @@
+import Foundation
+import Darwin
+
+// These models are UI-only dependencies of the production router/directory
+// reader. The intake, classification, queue and filesystem code are unchanged.
+struct PatchProjectDraft {}
+struct FileEntry {
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let size: Int64
+    let modifiedAt: Date?
+    init(name: String, path: String, isDirectory: Bool, size: Int64, modifiedAt: Date? = nil) {
+        self.name = name; self.path = path; self.isDirectory = isDirectory
+        self.size = size; self.modifiedAt = modifiedAt
+    }
+}
+func log(_ message: String) {}
+
+@main
+struct ExternalDocumentTests {
+    @MainActor
+    static func main() async throws {
+        var checks = 0
+        func check(_ condition: Bool, _ message: String) {
+            checks += 1
+            if !condition { fatalError(message) }
+        }
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("5013-shares-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let inbox = root.appendingPathComponent("intake", isDirectory: true)
+        let senderA = root.appendingPathComponent("sender-A", isDirectory: true)
+        let senderB = root.appendingPathComponent("sender-B", isDirectory: true)
+        try manager.createDirectory(at: senderA, withIntermediateDirectories: true)
+        try manager.createDirectory(at: senderB, withIntermediateDirectories: true)
+        let first = senderA.appendingPathComponent("same-name.5013")
+        let second = senderB.appendingPathComponent("same-name.5013")
+        let firstBytes = Data("5013PATCH\0first".utf8)
+        let secondBytes = Data("3105PATCH\0second".utf8)
+        try firstBytes.write(to: first)
+        try secondBytes.write(to: second)
+
+        // Shared-file collision handling uses the real receipt storage APIs.
+        let receipts = root.appendingPathComponent("receipts", isDirectory: true)
+        let savedDirectory = try ExternalDocumentInbox.keepForBrowsing(first, storageRoot: receipts)
+        let savedFile = savedDirectory.appendingPathComponent(first.lastPathComponent)
+        let duplicate = try ExternalDocumentInbox.receivedFile(named: second.lastPathComponent, storageRoot: receipts)
+        check(duplicate?.resolvingSymlinksInPath().standardizedFileURL.path
+              == savedFile.resolvingSymlinksInPath().standardizedFileURL.path,
+              "A second share detects the existing filename: \(duplicate?.path ?? "nil") vs \(savedFile.path)")
+        check(try Data(contentsOf: savedFile) == firstBytes, "Detecting a duplicate never overwrites bytes")
+        let keptDirectory = try ExternalDocumentInbox.keepForBrowsing(second, storageRoot: receipts)
+        check(keptDirectory != savedDirectory, "Keep Both creates a separate receipt")
+        check(try Data(contentsOf: savedFile) == firstBytes, "Keep Both preserves the original")
+        _ = try ExternalDocumentInbox.replaceReceivedFile(second, existing: savedFile, storageRoot: receipts)
+        check(try Data(contentsOf: savedFile) == secondBytes, "Confirmed Replace installs the incoming bytes")
+        do {
+            _ = try ExternalDocumentInbox.replaceReceivedFile(second, existing: first, storageRoot: receipts)
+            fatalError("Replacement outside Received Files must fail")
+        } catch { checks += 1 }
+
+        // Cold delivery: enqueue before any UI observer/consumer exists.
+        let router = IncomingURLRouter(inboxRoot: inbox)
+        router.enqueue(first)
+        let firstID = router.currentRequest!.id
+        router.enqueue(first) // Scene callback + SwiftUI callback for one file.
+        router.enqueue(second)
+        check(router.currentRequest?.id == firstID, "Duplicate delivery preserves the active request")
+        let preparedFirst = try await router.currentRequest!.preparedURL()
+        check(preparedFirst != first && preparedFirst.lastPathComponent == first.lastPathComponent,
+              "Snapshot is app-owned and preserves the provider filename")
+        try manager.removeItem(at: first)
+        check(try Data(contentsOf: preparedFirst) == firstBytes, "Source removal cannot invalidate a queued snapshot")
+        router.finish(firstID)
+        check(router.currentRequest?.url == second, "FIFO advances to the next share")
+        let secondID = router.currentRequest!.id
+        let preparedSecond = try await router.currentRequest!.preparedURL()
+        check(preparedFirst.deletingLastPathComponent() != preparedSecond.deletingLastPathComponent(),
+              "Same-named files from different senders never overwrite each other")
+        check(try Data(contentsOf: preparedSecond) == secondBytes, "Second sender's bytes are intact")
+        router.finish(secondID)
+        check(router.currentRequest == nil, "Queue finishes after both imports")
+
+        // Warm delivery after the consumer has already drained an earlier share.
+        let warm = senderA.appendingPathComponent("warm.3105")
+        try secondBytes.write(to: warm)
+        router.enqueue(warm)
+        let warmID = router.currentRequest!.id
+        check(try Data(contentsOf: await router.currentRequest!.preparedURL()) == secondBytes, "Warm delivery prepares a fresh request")
+        router.finish(warmID)
+        router.enqueue(warm, at: Date().addingTimeInterval(1))
+        check(router.currentRequest != nil, "An explicit re-share after the short duplicate window is accepted")
+        _ = try await router.currentRequest!.preparedURL()
+        router.finish(router.currentRequest!.id)
+
+        // A failed source must not poison later delivery.
+        router.enqueue(senderA.appendingPathComponent("missing.5013"))
+        let missingID = router.currentRequest!.id
+        do { _ = try await router.currentRequest!.preparedURL(); fatalError("Missing source must fail") }
+        catch { checks += 1 }
+        router.finish(missingID)
+        check(router.currentRequest == nil, "Failed import can be acknowledged without blocking the queue")
+
+        let bounded = IncomingURLRouter(preparesFiles: false)
+        for index in 0..<18 { bounded.enqueue(URL(fileURLWithPath: "/queue/\(index).5013")) }
+        check(bounded.overflowID != nil, "Queue overflow must be visible rather than silently dropping a share")
+
+        for (suffix, expected) in [("5013", ExternalDocumentKind.patch), ("3106", .patch), ("3105", .patch),
+                                   ("tendies", .wallpaper), ("5013cfg", .configuration), ("3106cfg", .configuration),
+                                   ("5013save", .saveBackup), ("3106save", .saveBackup),
+                                   ("5013fullbackup", .fullBackup), ("3106fullbackup", .fullBackup),
+                                   ("mobiledevicepairing", .pairing), ("mobilepair", .pairing), ("mobilepairing", .pairing), ("txt", .file)] {
+            let file = root.appendingPathComponent("document." + suffix)
+            try Data("payload".utf8).write(to: file)
+            check(ExternalDocumentKind.classify(file) == expected, "Dispatch \(suffix) to its own importer")
+        }
+        let plist = root.appendingPathComponent("ordinary.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["Label": "ordinary plist"], format: .xml, options: 0).write(to: plist)
+        check(ExternalDocumentKind.classify(plist) == .file, "Ordinary plist must open in Files, not be stolen by pairing")
+        try firstBytes.write(to: plist)
+        check(ExternalDocumentKind.classify(plist) == .patch, "Patch magic wins over a misleading plist extension")
+        let rp: [String: Any] = ["public_key": Data(repeating: 1, count: 32), "private_key": Data(repeating: 2, count: 32), "identifier": "host"]
+        try PropertyListSerialization.data(fromPropertyList: rp, format: .binary, options: 0).write(to: plist)
+        check(ExternalDocumentKind.classify(plist) == .pairing, "Recognize actual pairing plists by content")
+
+        let coordinator = PatchDraftCoordinator()
+        coordinator.presentImport(warm)
+        coordinator.clearImport()
+        check(coordinator.sharedDestination == .patches, "Clearing an import job cannot erase its visible navigation destination")
+        let oldNavigation = coordinator.sharedNavigationID
+        coordinator.showSharedDestination(.patches)
+        check(coordinator.sharedNavigationID != oldNavigation, "Repeated warm imports can focus the same feature again")
+
+        struct App { let id: String; let path: String }
+        let readable = App(id: "readable", path: "/container/readable")
+        let unresolved = App(id: "installed-without-access", path: "")
+        let merged = AppDataCatalogMerger.includingUnresolved([readable], candidates: [App(id: "readable", path: ""), unresolved, unresolved], identifier: { $0.id }, path: { $0.path })
+        check(merged.map(\.id) == ["readable", "installed-without-access"], "Do not hide installed apps or duplicate an already readable container")
+        check(MHAIdentifierCatalog.untried(["a", "b", "c", "c", "d"], attempted: ["a", "b"]) == ["c", "d"],
+              "MHA pass must not retry API/MCM candidates or duplicate identifiers")
+
+        // Exercise the exact bounded, nonmapped production reader used for
+        // LaunchServices stores, including the 64 KiB read-chunk boundary.
+        let regularFile = root.appendingPathComponent("stable-reader.bin")
+        let regularBytes = Data((0..<65_537).map { UInt8($0 % 251) })
+        try regularBytes.write(to: regularFile)
+        let stableRead = TestDirectoryReader.readStableRegularFile(
+            atPath: regularFile.path, maximumBytes: regularBytes.count + 1
+        )
+        check(stableRead?.data == regularBytes,
+              "Stable regular-file reader returns exact bytes across read chunks")
+        check(stableRead?.status.st_size == Int64(regularBytes.count),
+              "Stable regular-file reader returns the matching file metadata")
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: regularFile.path, maximumBytes: regularBytes.count
+        )?.data == regularBytes, "A file exactly at the read limit is accepted")
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: regularFile.path, maximumBytes: regularBytes.count - 1
+        ) == nil, "A file exceeding the read limit is rejected")
+
+        let emptyFile = root.appendingPathComponent("stable-reader-empty.bin")
+        try Data().write(to: emptyFile)
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: emptyFile.path, maximumBytes: 0
+        )?.data == Data(), "An empty regular file is valid with a zero-byte limit")
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: root.appendingPathComponent("missing-stable-reader.bin").path, maximumBytes: 16
+        ) == nil, "A missing file is rejected")
+        let symbolicLink = root.appendingPathComponent("stable-reader-link.bin")
+        try manager.createSymbolicLink(at: symbolicLink, withDestinationURL: regularFile)
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: symbolicLink.path, maximumBytes: regularBytes.count
+        ) == nil, "A symbolic link is rejected instead of following its target")
+        let namedPipe = root.appendingPathComponent("stable-reader.fifo")
+        check(mkfifo(namedPipe.path, 0o600) == 0, "Create a named-pipe reader fixture")
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: namedPipe.path, maximumBytes: 16
+        ) == nil, "A named pipe is rejected without waiting for a writer")
+
+        let directory = root.appendingPathComponent("directory", isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        check(TestDirectoryReader.readStableRegularFile(
+            atPath: directory.path, maximumBytes: 65_537
+        ) == nil, "A directory is rejected instead of being read as a regular file")
+        check(try TestDirectoryReader.listFilesChecked(at: directory.path).isEmpty, "A readable empty directory is genuinely empty")
+        let child = directory.appendingPathComponent("visible-name.txt")
+        try Data("data".utf8).write(to: child)
+        if getuid() != 0 {
+            defer { chmod(directory.path, 0o700) }
+            check(chmod(directory.path, 0o400) == 0, "Prepare read-without-search permission fixture")
+            let entries = try TestDirectoryReader.listFilesChecked(at: directory.path)
+            check(entries.map(\.name) == ["visible-name.txt"], "Child stat denial must not hide an existing filename")
+            check(chmod(directory.path, 0) == 0, "Prepare denied directory fixture")
+            do { _ = try TestDirectoryReader.listFilesChecked(at: directory.path); fatalError("Denied directory must throw, not return empty") }
+            catch { checks += 1 }
+        }
+        print("PASS: \(checks) shared-document and scan regression checks")
+    }
+}

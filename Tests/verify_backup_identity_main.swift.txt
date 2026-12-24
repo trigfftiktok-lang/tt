@@ -1,0 +1,285 @@
+import Foundation
+import Darwin
+
+// No storage, backup, hash, or restore implementation is replaced by a stub.
+@main
+struct BackupIdentityTests {
+    private static var assertions = 0
+    private static let manager = FileManager.default
+
+    private struct Fixture {
+        let center: BackupCenter
+        let target: URL
+        let record: BackupRecord
+    }
+
+    private static func check(_ condition: Bool, _ message: String) {
+        guard condition else { fatalError("FAIL: " + message) }
+        assertions += 1
+    }
+
+    private static func reject(_ message: String, _ action: () throws -> Void) {
+        do { try action() } catch { assertions += 1; return }
+        fatalError("FAIL: expected rejection — " + message)
+    }
+
+    private static func changed(
+        _ record: BackupRecord, id: UUID? = nil, kind: BackupKind? = nil,
+        target: String? = nil, payload: String? = nil, hash: String? = nil,
+        createdAt: Date? = nil, pinned: Bool? = nil
+    ) -> BackupRecord {
+        BackupRecord(
+            id: id ?? record.id, kind: kind ?? record.kind, feature: record.feature,
+            targetPath: target ?? record.targetPath, containerPath: record.containerPath,
+            bundleID: record.bundleID, payloadRelativePath: payload ?? record.payloadRelativePath,
+            sha256: hash ?? record.sha256, byteCount: record.byteCount,
+            fileDevice: record.fileDevice, fileInode: record.fileInode,
+            createdAt: createdAt ?? record.createdAt, reason: record.reason,
+            appVersion: record.appVersion, osBuild: record.osBuild, pinned: pinned ?? record.pinned
+        )
+    }
+
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private static func writeManifest(_ records: [BackupRecord], at root: URL) throws {
+        struct Manifest: Encodable { let version = 1; let records: [BackupRecord] }
+        try encoder().encode(Manifest(records: records)).write(to: root.appendingPathComponent("manifest.json"))
+    }
+
+    private static func metadataURL(_ record: BackupRecord, center: BackupCenter) -> URL {
+        record.payloadURL(rootURL: center.rootURL).deletingLastPathComponent().appendingPathComponent("record.json")
+    }
+
+    private static func makeFixture(at root: URL) throws -> Fixture {
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        let target = root.appendingPathComponent("target.txt")
+        try Data("before".utf8).write(to: target)
+        let center = BackupCenter(rootURL: root.appendingPathComponent("Backups", isDirectory: true))
+        let record = try center.createVersionSnapshot(target: target, feature: .file, reason: "identity test")
+        try Data("after".utf8).write(to: target)
+        return Fixture(center: center, target: target, record: record)
+    }
+
+    static func main() throws {
+        let root = manager.temporaryDirectory.appendingPathComponent("5013-backup-identity-\(UUID())", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+
+        let normal = try makeFixture(at: root.appendingPathComponent("normal"))
+        try normal.center.restore(normal.record)
+        check(try Data(contentsOf: normal.target) == Data("before".utf8), "legitimate version restore remains functional")
+        normal.center.reloadFromDisk()
+        let reloaded = normal.center.record(id: normal.record.id)!
+        check(reloaded.payloadRelativePath == normal.record.payloadRelativePath, "existing generated payload paths survive manifest reload")
+        try normal.center.restore(reloaded)
+        check(try Data(contentsOf: normal.target) == Data("before".utf8), "ISO8601 metadata precision permits restore after reload")
+
+        let forged = try makeFixture(at: root.appendingPathComponent("forged"))
+        let victim = root.appendingPathComponent("victim.txt")
+        try Data("unrelated".utf8).write(to: victim)
+        for altered in [
+            changed(forged.record, target: victim.path),
+            changed(forged.record, payload: "../../victim.txt"),
+            changed(forged.record, hash: String(repeating: "0", count: 64)),
+            changed(forged.record, kind: .manual),
+            changed(forged.record, pinned: true),
+        ] {
+            reject("caller cannot substitute metadata under an existing UUID") { try forged.center.restore(altered) }
+            reject("caller cannot substitute deletion metadata") { try forged.center.delete(altered) }
+        }
+        check(try Data(contentsOf: victim) == Data("unrelated".utf8), "forged operations never touch unrelated target")
+        check(try Data(contentsOf: forged.target) == Data("after".utf8), "rejected restore does not modify real target")
+        check(manager.fileExists(atPath: forged.record.payloadURL(rootURL: forged.center.rootURL).path), "rejected delete retains real payload")
+
+        let pinned = try makeFixture(at: root.appendingPathComponent("pinned"))
+        try pinned.center.setPinned(true, recordID: pinned.record.id)
+        reject("stale caller cannot bypass changed authoritative pin state") { try pinned.center.delete(pinned.record) }
+        for index in 0..<24 {
+            _ = try pinned.center.createVersionSnapshot(target: pinned.target, feature: .file, reason: "retention \(index)")
+        }
+        check(pinned.center.record(id: pinned.record.id)?.pinned == true, "automatic retention keeps pinned record")
+        check(manager.fileExists(atPath: pinned.record.payloadURL(rootURL: pinned.center.rootURL).path), "automatic retention keeps pinned bytes")
+        let original = pinned.center.records().first { $0.kind == .original }!
+        reject("original snapshot cannot be removed") { try pinned.center.delete(original) }
+        reject("forged kind cannot bypass original protection") { try pinned.center.delete(changed(original, kind: .version)) }
+        check(manager.fileExists(atPath: original.payloadURL(rootURL: pinned.center.rootURL).path), "original payload remains intact")
+
+        let sibling = try makeFixture(at: root.appendingPathComponent("siblings"))
+        let siblingDirectory = sibling.record.payloadURL(rootURL: sibling.center.rootURL).deletingLastPathComponent()
+        let unknownSibling = siblingDirectory.appendingPathComponent("keep-this.txt")
+        try Data("keep".utf8).write(to: unknownSibling)
+        try sibling.center.delete(sibling.record)
+        check(try Data(contentsOf: unknownSibling) == Data("keep".utf8), "delete never recursively removes unknown sibling files")
+        check(!manager.fileExists(atPath: sibling.record.payloadURL(rootURL: sibling.center.rootURL).path), "normal deletion removes only the selected payload")
+        check(sibling.center.record(id: sibling.record.id) == nil, "normal deletion updates manifest")
+
+        let unsafePaths = ["", "/tmp/payload", "../victim.txt", "Versions/../../victim.txt", "Versions", "Versions/payload", "Versions/./payload", "Versions/../payload", "Manual/wrong-kind/payload"]
+        for (index, path) in unsafePaths.enumerated() {
+            let fixture = try makeFixture(at: root.appendingPathComponent("path-\(index)"))
+            let altered = changed(fixture.record, payload: path)
+            try writeManifest([altered], at: fixture.center.rootURL)
+            fixture.center.reloadFromDisk()
+            check(fixture.center.record(id: altered.id) == nil, "unsafe manifest path rejected: \(path)")
+            reject("unsafe manifest record cannot restore") { try fixture.center.restore(altered) }
+            reject("unsafe manifest record cannot delete") { try fixture.center.delete(altered) }
+            check(manager.fileExists(atPath: fixture.record.payloadURL(rootURL: fixture.center.rootURL).path), "manifest rejection never deletes underlying valid payload")
+        }
+
+        for duplicateID in [true, false] {
+            let fixture = try makeFixture(at: root.appendingPathComponent("duplicate-\(duplicateID)"))
+            let duplicate = duplicateID ? fixture.record : changed(fixture.record, id: UUID())
+            try writeManifest([fixture.record, duplicate], at: fixture.center.rootURL)
+            fixture.center.reloadFromDisk()
+            check(fixture.center.records().isEmpty, "ambiguous duplicate \(duplicateID ? "ID" : "payload path") records are rejected")
+        }
+
+        let wrongID = try makeFixture(at: root.appendingPathComponent("metadata-id"))
+        try encoder().encode(changed(wrongID.record, id: UUID())).write(to: metadataURL(wrongID.record, center: wrongID.center))
+        reject("payload metadata ID must match manifest ID") { try wrongID.center.restore(wrongID.record) }
+        reject("metadata mismatch prevents deletion") { try wrongID.center.delete(wrongID.record) }
+        wrongID.center.reloadFromDisk()
+        check(wrongID.center.record(id: wrongID.record.id) == nil, "metadata identity mismatch excluded during manifest loading")
+
+        for removeMetadata in [true, false] {
+            let orphan = try makeFixture(at: root.appendingPathComponent("orphan-original-\(removeMetadata)"))
+            let firstOriginal = orphan.center.records().first { $0.kind == .original }!
+            let originalPayload = firstOriginal.payloadURL(rootURL: orphan.center.rootURL)
+            let immutableBytes = try Data(contentsOf: originalPayload)
+            let originalMetadata = metadataURL(firstOriginal, center: orphan.center)
+            if removeMetadata { try manager.removeItem(at: originalMetadata) }
+            else { try Data("invalid metadata".utf8).write(to: originalMetadata) }
+            let reopened = BackupCenter(rootURL: orphan.center.rootURL)
+            check(reopened.record(id: firstOriginal.id) == nil, "unverified original is excluded from trusted manifest")
+            reject("original creation cannot overwrite orphaned first-original bytes") {
+                _ = try reopened.recordOriginalIfNeeded(target: orphan.target, feature: .file, reason: "must fail closed")
+            }
+            let copiedSource = root.appendingPathComponent("copied-source-\(removeMetadata).txt")
+            let copiedBytes = Data("replacement preimage".utf8)
+            try copiedBytes.write(to: copiedSource)
+            reject("verified-copy original path cannot replace orphaned first-original bytes") {
+                _ = try reopened.recordOriginalFromVerifiedCopyIfNeeded(
+                    target: orphan.target, copiedSource: copiedSource,
+                    sha256Hex: BackupCenter.hashData(copiedBytes), feature: .file, reason: "must also fail closed"
+                )
+            }
+            reject("version snapshot fails closed when original slot is unverified") {
+                _ = try reopened.createVersionSnapshot(target: orphan.target, feature: .file, reason: "no replacement original")
+            }
+            check(try Data(contentsOf: originalPayload) == immutableBytes, "orphaned original payload remains byte-for-byte unchanged")
+            check(try Data(contentsOf: orphan.target) == Data("after".utf8), "failed original recovery never modifies live target")
+        }
+
+        let finalLink = try makeFixture(at: root.appendingPathComponent("payload-link"))
+        let finalPayload = finalLink.record.payloadURL(rootURL: finalLink.center.rootURL)
+        try manager.removeItem(at: finalPayload)
+        try manager.createSymbolicLink(at: finalPayload, withDestinationURL: victim)
+        reject("payload symlink rejected for restore") { try finalLink.center.restore(finalLink.record) }
+        reject("payload symlink rejected for delete") { try finalLink.center.delete(finalLink.record) }
+
+        let directoryLink = try makeFixture(at: root.appendingPathComponent("directory-link"))
+        let oldDirectory = directoryLink.record.payloadURL(rootURL: directoryLink.center.rootURL).deletingLastPathComponent()
+        let relocated = root.appendingPathComponent("relocated", isDirectory: true)
+        try manager.moveItem(at: oldDirectory, to: relocated)
+        try manager.createSymbolicLink(at: oldDirectory, withDestinationURL: relocated)
+        reject("symlink directory escape rejected for restore") { try directoryLink.center.restore(directoryLink.record) }
+        reject("symlink directory escape rejected for delete") { try directoryLink.center.delete(directoryLink.record) }
+        check(try Data(contentsOf: relocated.appendingPathComponent("payload")) == Data("before".utf8), "escaped payload remains untouched")
+
+        let directoryPayload = try makeFixture(at: root.appendingPathComponent("payload-directory"))
+        let payloadDirectory = directoryPayload.record.payloadURL(rootURL: directoryPayload.center.rootURL)
+        try manager.removeItem(at: payloadDirectory)
+        try manager.createDirectory(at: payloadDirectory, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: payloadDirectory.appendingPathComponent("child.txt"))
+        reject("directory cannot masquerade as a payload") { try directoryPayload.center.delete(directoryPayload.record) }
+        check(manager.fileExists(atPath: payloadDirectory.appendingPathComponent("child.txt").path), "directory contents never recursively deleted")
+
+        let metadataLink = try makeFixture(at: root.appendingPathComponent("metadata-link"))
+        let metadata = metadataURL(metadataLink.record, center: metadataLink.center)
+        try manager.removeItem(at: metadata)
+        try manager.createSymbolicLink(at: metadata, withDestinationURL: victim)
+        reject("metadata symlink is not followed") { try metadataLink.center.restore(metadataLink.record) }
+
+        let oversizedMetadata = try makeFixture(at: root.appendingPathComponent("metadata-size"))
+        try Data(repeating: 0x61, count: 256 * 1024 + 1)
+            .write(to: metadataURL(oversizedMetadata.record, center: oversizedMetadata.center))
+        reject("metadata reads are bounded") { try oversizedMetadata.center.restore(oversizedMetadata.record) }
+
+        let expired = try makeFixture(at: root.appendingPathComponent("expired-restore"))
+        let old = changed(expired.record, createdAt: Date().addingTimeInterval(-40 * 24 * 60 * 60))
+        try encoder().encode(old).write(to: metadataURL(expired.record, center: expired.center))
+        let expiredRecords = expired.center.records().map { $0.id == old.id ? old : $0 }
+        try writeManifest(expiredRecords, at: expired.center.rootURL)
+        expired.center.reloadFromDisk()
+        let expiredRecord = expired.center.record(id: old.id)!
+        try expired.center.restore(expiredRecord)
+        check(try Data(contentsOf: expired.target) == Data("before".utf8), "pre-restore backup retention cannot purge active restore input")
+
+        let journals = try makeFixture(at: root.appendingPathComponent("journals"))
+        reject("journal creation rejects an unknown backup identity") {
+            _ = try journals.center.beginJournal(target: journals.target, feature: .file,
+                                                 backupRecordID: UUID(), reason: "unknown record")
+        }
+        reject("journal creation rejects a different backup target") {
+            _ = try journals.center.beginJournal(target: victim, feature: .file,
+                                                 backupRecordID: journals.record.id, reason: "wrong target")
+        }
+        reject("journal creation rejects a different backup feature") {
+            _ = try journals.center.beginJournal(target: journals.target, feature: .manual,
+                                                 backupRecordID: journals.record.id, reason: "wrong feature")
+        }
+        let journalID = try journals.center.beginJournal(target: journals.target, feature: .file,
+                                                        backupRecordID: journals.record.id, reason: "test")
+        let journalDirectory = journals.center.rootURL.appendingPathComponent("Journals", isDirectory: true)
+        let journalURL = journalDirectory.appendingPathComponent("\(journalID.uuidString).json")
+        let validJournal = try Data(contentsOf: journalURL)
+        for wrongTarget in [true, false] {
+            let alteredJournal = BackupJournal(
+                id: journalID,
+                targetPath: wrongTarget ? victim.path : journals.target.standardizedFileURL.path,
+                feature: wrongTarget ? .file : .manual,
+                backupRecordID: journals.record.id,
+                createdAt: Date(), reason: "mismatched recovery"
+            )
+            try encoder().encode(alteredJournal).write(to: journalURL)
+            check(journals.center.recoverPendingJournals() == 0, "journal recovery rejects mismatched target or feature")
+            check(try Data(contentsOf: journals.target) == Data("after".utf8), "mismatched journal cannot overwrite live target")
+            check(manager.fileExists(atPath: journalURL.path), "rejected recovery retains journal for inspection")
+        }
+        try validJournal.write(to: journalURL)
+        for index in 0..<24 {
+            _ = try journals.center.createVersionSnapshot(target: journals.target, feature: .file,
+                                                          reason: "while recovery is pending \(index)")
+        }
+        check(journals.center.record(id: journals.record.id) != nil, "retention protects pending journal's pre-write record")
+        check(try Data(contentsOf: journals.record.payloadURL(rootURL: journals.center.rootURL)) == Data("before".utf8),
+              "retention protects pending journal's pre-write bytes")
+        check(journals.center.recoverPendingJournals() == 1, "pending journal remains recoverable beyond retention limit")
+        check(try Data(contentsOf: journals.target) == Data("before".utf8), "pending recovery restores its original preimage")
+        _ = try journals.center.createVersionSnapshot(target: journals.target, feature: .file, reason: "after recovery")
+        check(journals.center.record(id: journals.record.id) == nil, "committed journal no longer exempts version from retention")
+        // Recreate a pending journal to exercise filename and directory checks.
+        let remaining = journals.center.records().first { $0.kind == .version }!
+        let pendingID = try journals.center.beginJournal(target: journals.target, feature: .file,
+                                                        backupRecordID: remaining.id, reason: "directory test")
+        let pendingURL = journalDirectory.appendingPathComponent("\(pendingID.uuidString).json")
+        try manager.copyItem(at: pendingURL, to: journalDirectory.appendingPathComponent("\(UUID().uuidString).json"))
+        check(journals.center.pendingJournals().count == 1, "journal filename must match its recorded identity")
+        let relocatedJournals = root.appendingPathComponent("relocated-journals", isDirectory: true)
+        try manager.moveItem(at: journalDirectory, to: relocatedJournals)
+        try manager.createSymbolicLink(at: journalDirectory, withDestinationURL: relocatedJournals)
+        check(journals.center.pendingJournals().isEmpty, "journal listing refuses a symlinked parent directory")
+        journals.center.commitJournal(pendingID)
+        check(manager.fileExists(atPath: relocatedJournals.appendingPathComponent("\(pendingID.uuidString).json").path), "commit never follows a journal-directory symlink")
+        reject("new journal cannot be written through a symlinked parent") {
+            _ = try journals.center.beginJournal(target: journals.target, feature: .file,
+                                                 backupRecordID: remaining.id, reason: "refuse symlink")
+        }
+        check(try Data(contentsOf: victim) == Data("unrelated".utf8), "all rejected identity/path operations preserve unrelated data")
+
+        print("PASS: \(assertions) production backup-identity assertions")
+    }
+}
